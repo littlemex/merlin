@@ -172,7 +172,13 @@ class Cosmos3Omni:
         else:
             self._und_cache.move_to_end(key)
             self.stats["und_hits"] += 1
-        h_gen = self.backbone.gen(hidden[und_len:], cos[und_len:], sin[und_len:], kv)
+        gen_in = (hidden[und_len:], cos[und_len:], sin[und_len:], kv)
+        if getattr(self.backbone, "device_heads", False) and not has_sound and not has_action and dt == C.BF16:
+            pred = self.backbone.gen_pred(*gen_in)[vision_mse_loss_indexes - und_len]
+            preds_vision = P.unpatchify(pred, vision_token_shapes, vision_noisy_frame_indexes, orig_shapes,
+                                        cfg.latent_patch_size, cfg.latent_channel)
+            return self._result(preds_vision, None, None, return_dict)
+        h_gen = self.backbone.gen(*gen_in)
         h_gen = C.rmsnorm(h_gen, h.norm_gen, cfg.rms_norm_eps)
 
         def rows(idx):  # joint-sequence indexes -> gen rows (every prediction index is in the gen part)
@@ -193,10 +199,14 @@ class Cosmos3Omni:
             pa = P.domain_linear(rows(action_mse_loss_indexes), h.extra["action_proj_out.fc.weight"],
                                  h.extra["action_proj_out.bias.weight"], dom, cfg.hidden_size, cfg.action_dim)
             preds_action = P.unpack_action(pa, action_token_shapes, action_noisy_frame_indexes, cfg.action_dim)
+        return self._result(preds_vision, preds_sound, preds_action, return_dict)
+
+    @staticmethod
+    def _result(vision, sound, action, return_dict: bool):
         if not return_dict:
-            return preds_vision, preds_sound, preds_action
+            return vision, sound, action
         from types import SimpleNamespace
 
-        return SimpleNamespace(sample=preds_vision, sound=preds_sound, action=preds_action)
+        return SimpleNamespace(sample=vision, sound=sound, action=action)
 
     __call__ = forward
