@@ -27,6 +27,8 @@ def _main(rank, world, a):
     import locfree
 
     locfree.apply()
+    # both layouts at the padded lengths; device_gen_lengths.py measures the real ones
+    E.split_lengths = lambda N, U, tp: (E.bucket(N, E.GEN_BUCKETS, E.GEN_ALIGN, E.GEN_MAX) // tp, E.bucket(U, E.UND_BUCKETS))
     t0 = time.time()
     say = lambda *x: print(f"[{time.time() - t0:5.0f}s r{rank}]", *x, flush=True)  # noqa: E731
     log = say if rank == 0 else (lambda *x: None)
@@ -79,7 +81,7 @@ def _main(rank, world, a):
     def layer_args(handle):
         kv, U, Ub = eng.und_kv[handle]
         _, cd, sd, md = eng.gen_geom[handle]
-        cs, ss, qm, kv_all = eng.split_geom[handle]
+        cs, ss, qm, kv_all, _ = eng.split_geom[handle]
         return {False: (old_g, lambda i: (cd, sd, *kv[i], md, *old_w[i])), True: (eng.gen_split_g, lambda i: (cs, ss, *kv_all[i], md, qm, *eng.split_w[i]))}
 
     # ---- 1. one layer
@@ -162,7 +164,7 @@ def _main(rank, world, a):
             kv, _, _ = eng.und_kv[c[0]]
             _, cd, sd, _ = eng.gen_geom[c[0]]
             eng.gen_split_g = lambda x, den, cs, ss, k, v, md, qm, *w: old_g(x, den, cs, ss, k, v, md, *w)
-            eng.split_geom, eng.split_w = {c[0]: (cd, sd, None, kv)}, old_w
+            eng.split_geom, eng.split_w = {c[0]: (cd, sd, None, kv, eng.gen_geom[c[0]][3])}, old_w
         ts = []
         for _ in range(reps):
             dist.all_reduce(torch.zeros(1))

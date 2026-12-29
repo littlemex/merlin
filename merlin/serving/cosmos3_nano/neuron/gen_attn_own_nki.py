@@ -168,7 +168,8 @@ def gen_attn(qT, kT, v, kbias, qbias):
     bias = nl.ndarray((P, nk), dtype=f32, buffer=nl.sbuf)  # bias[p, j] of key j * 128 + p
     nisa.dma_copy(dst=bias, src=kbias.ap(pattern=[[1, P], [P, nk]], offset=0))
     ub = M - N
-    # first key of each 128-key block of the sample; the last prompt block may run into the generated keys, and the last generated window may overlap the one before it
+    # first key of each 128-key block of the sample; the last prompt block may run into the generated keys, and the last
+    # generated window may overlap the one before it
     starts = list(range(0, ub, P)) + [ub + min(a, N - P * STRIDE) for a in range(0, N, P * STRIDE)]
     nc = len(starts)
     every = nk // nc  # one of them per that many key tiles of the main loop
