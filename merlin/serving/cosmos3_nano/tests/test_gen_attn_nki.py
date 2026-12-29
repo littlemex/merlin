@@ -49,6 +49,7 @@ def _run(q, k, v, keep):
     (640, 70, 128, 577, 8),  # two blocks, the last one short: neighbours of different widths both ways
     (1024, 128, 128, 1024, 8),  # two full blocks
     (1280, 70, 128, 1200, 8),  # three blocks, the last one short
+    (640, 130, 512, 300, 8),  # key tiles that are padding only, in both padded ranges; a query block of padding only
 ])
 def test_matches_attend(N, U, Ub, n, nq, big):
     q, k, v, keep = _inputs(N, U, Ub, n, seed=N, nq=nq)
