@@ -19,6 +19,7 @@ denoising step's gen pass reads them, so the und tower runs once per prompt inst
 
 from __future__ import annotations
 
+import os
 from collections import OrderedDict, deque
 
 import torch
