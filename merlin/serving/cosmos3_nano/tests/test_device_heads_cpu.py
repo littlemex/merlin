@@ -91,6 +91,21 @@ def test_input_tokens_equal_the_host_packing():
     assert _rel(out[:-3], hidden) < 1e-3 and not out[-3:].any()
 
 
+def test_input_rows_equal_concat_and_pad():
+    """Bit for bit, for N at, below and shrinking within one padded length, and without aliasing what was returned before."""
+    e = E.TPEngine.__new__(E.TPEngine)
+    e.dev, e.in_bufs = torch.device("cpu"), OrderedDict()
+    threads, held = torch.get_num_threads(), []
+    for k, (N, Nb) in enumerate([(16, 16), (12, 16), (12, 16), (9, 16), (15, 16), (5, 8), (9, 16)] + [(3, 20 + i) for i in range(6)]):
+        x = torch.randn(N, 7, generator=torch.Generator().manual_seed(k)).to(C.BF16)
+        kept = x.clone()
+        want = e._pad(torch.cat([x[:, :6], torch.ones(N, 1, dtype=C.BF16), x[:, 6:]], 1), Nb)
+        held.append((e._rows(x, Nb), want))
+        assert torch.equal(x, kept)
+    assert all(torch.equal(got, want) for got, want in held)
+    assert len(e.in_bufs) == E.IN_BUFS and torch.get_num_threads() == threads
+
+
 def test_tables_follow_the_position_ids_across_both_paths():
     cfg, new, dn = _model(True)
     _, old, do = _model(False)

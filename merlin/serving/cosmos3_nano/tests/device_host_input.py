@@ -9,7 +9,7 @@ import statistics
 import sys
 import time
 
-REPS = 8
+REPS = 12
 
 
 def _main(rank, world, a):
@@ -27,7 +27,7 @@ def _main(rank, world, a):
     now, ev = time.perf_counter, []
     mark = lambda name: ev.append((name, now()))  # noqa: E731
     eng = E.TPEngine(a[0], rank, world, log=lambda *x: None)
-    real_rows, kept = eng._rows, {}
+    real_rows = eng._rows
 
     def old(x, Nb):
         c = x.shape[1] - 1
@@ -39,34 +39,11 @@ def _main(rank, world, a):
         mark("rows to device")
         return t
 
-    def fill(x, Nb):
-        N, c = x.shape[0], x.shape[1] - 1
-        if Nb not in kept:
-            h = torch.zeros(Nb, c + 2, dtype=E.BF16)
-            h[:N, c] = 1
-            kept[Nb] = (h, h.to(eng.dev))
-        h, d = kept[Nb]
-        h[:N, :c] = x[:, :c]
-        h[:N, c + 1:] = x[:, c:]
-        mark("fill")
-        return h, d
-
-    def host_kept(x, Nb):
-        d = fill(x, Nb)[0].to(eng.dev)
-        mark("rows to device")
-        return d
-
-    def both_kept(x, Nb):
-        h, d = fill(x, Nb)
-        d.copy_(h)
-        mark("rows to device")
-        return d
-
     def one_thread(x, Nb):
         n = torch.get_num_threads()
         torch.set_num_threads(1)
         try:
-            return both_kept(x, Nb)
+            return old(x, Nb)
         finally:
             torch.set_num_threads(n)
 
@@ -75,7 +52,7 @@ def _main(rank, world, a):
         mark("rows to device")
         return d
 
-    ways = {"old": old, "host kept": host_kept, "both kept": both_kept, "both kept, 1 thread": one_thread, "engine": engine}
+    ways = {"old": old, "old, 1 thread": one_thread, "engine": engine}
     names, state = list(ways), {"k": -1, "seen": 0, "on": False}
     recs = {n: [] for n in names}
     gen, in_g, smp = eng.gen, eng.in_g, eng.gen_smp_g
