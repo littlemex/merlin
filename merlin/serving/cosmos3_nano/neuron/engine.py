@@ -67,6 +67,23 @@ def bucket(n: int, buckets, align: int = 0, max_len: int = 0) -> int:
 GEN_AR_BF16 = os.environ.get("COSMOS3_GEN_AR_BF16", "0") == "1"
 
 
+# Gen attention as one NKI kernel (gen_attn_nki.py) instead of core.attend's materialized FP32 scores. Opt-in.
+GEN_ATTN_NKI = os.environ.get("COSMOS3_GEN_ATTN_NKI", "0") == "1"
+
+
+def _make_gen_attn():
+    """Built at import time: defining an nki.jit kernel while dynamo traces fails."""
+    import nki
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from . import gen_attn_nki
+
+    return wrap_nki(nki.jit(gen_attn_nki.gen_attn))[2]
+
+
+_GEN_ATTN = _make_gen_attn() if GEN_ATTN_NKI else None
+
+
 def _ar(t):
     import torch.distributed._functional_collectives as fc
 
@@ -92,7 +109,20 @@ def gen_body(x, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn, kn, wo, ln2,
              tp: int, q_chunk: int):
     w = C.PathW(ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd)
     ar = None if tp == 1 else (_ar_native if GEN_AR_BF16 else _ar)
+    if _GEN_ATTN is not None:
+        return gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar)
     return C.gen_layer(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar=ar, q_chunk=q_chunk)
+
+
+def gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar):
+    """``C.gen_layer`` with the attention kernel. kmask here is its FP32 per-key bias [M, 1] (``TPEngine.gen``)."""
+    q, k, v = C.project_qkv(x, w, cos, sin, hd, eps)
+    n, nq, _ = q.shape
+    kk, vv = torch.cat([und_k, k], 0), torch.cat([und_v, v], 0)
+    m, nkv, _ = kk.shape
+    o = _GEN_ATTN(q.reshape(n, nq * hd).t().contiguous(), kk.reshape(m, nkv * hd).t().contiguous(),
+                  vv.reshape(m, nkv * hd).contiguous(), kmask)
+    return C.finish_layer(x, o.t(), w, eps, ar)
 
 
 def dec_body(x, cos, sin, pos, k_cache, v_cache, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int,
@@ -227,6 +257,10 @@ class TPEngine:
             kmask = torch.zeros(Ub + Nb, dtype=torch.bool)
             kmask[:U] = True
             kmask[Ub:Ub + N] = True
+            if _GEN_ATTN is not None:
+                from .gen_attn_nki import MASKED, OFFSET
+
+                kmask = torch.where(kmask, -OFFSET, MASKED).to(torch.float32)[:, None]
             self.gen_geom[handle] = (N, self._pad(cos, Nb, 1.0).to(self.dev), self._pad(sin, Nb).to(self.dev),
                                      kmask.to(self.dev))
         n0, cd, sd, md = self.gen_geom[handle]
