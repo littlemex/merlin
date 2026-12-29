@@ -86,6 +86,17 @@ def skip_blank_encode(pipe) -> None:
     pipe.prepare_latents, pipe._encode_video = prepare_latents, _encode_video
 
 
+def decode_on_device(pipe, driver) -> None:
+    """Send the pipeline's VAE decode to the engine's decoder. Encoding (conditioned requests) stays on the host."""
+    from types import SimpleNamespace
+
+    def decode(z, return_dict: bool = True):
+        y = driver.call("vae_decode", z.to(torch.bfloat16).contiguous())
+        return SimpleNamespace(sample=y) if return_dict else (y,)
+
+    pipe.vae.decode = decode
+
+
 def build_pipeline(model_path: str, omni):
     from diffusers import Cosmos3OmniPipeline
 

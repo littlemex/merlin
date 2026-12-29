@@ -259,6 +259,7 @@ class TPEngine:
         self.cfg = cfg = Cosmos3Config.from_json(model)
         assert cfg.tp_ok(tp), tp
         self.rank, self.tp, self.log = rank, tp, log
+        self.model, self.vae = model, None  # the VAE decoder is built on the first ``vae_decode``
         self.dec_group = dec_group
         self.dev = dev or torch.device("neuron:0")
         self.L = cfg.num_hidden_layers if layers is None else layers
@@ -418,6 +419,18 @@ class TPEngine:
             self._check("proj_out", self.pred, self._out_host, xd)
             return xd[:N]
         return xd.cpu()[:N]
+
+    # -------------------------------------------------------------------------------- VAE decode (opt-in)
+    def vae_decode(self, z: torch.Tensor):
+        """Decoder latents z [1, 48, T, h, w] (BF16, host, on every rank) -> clip in [-1, 1] on the host (rank 0; the other
+        ranks return what their part of the decoder returns). Queued gen launches finish first."""
+        if self.vae is None:
+            from .vae import build_decoder
+
+            self.vae = build_decoder(self.model, self.rank, self.tp)
+        while self._pend:
+            wait(self._pend.popleft())
+        return self.vae.decode(z)
 
     # -------------------------------------------------------------------------------- AR (Reasoner) path
     def ar_prefill(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, ctx: int) -> torch.Tensor:
