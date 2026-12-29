@@ -98,7 +98,7 @@ def _main(rank, world, a):
         w = E.SplitW(*[t.cpu().float() for t in eng.split_w[i]])
         uk, uv = (t.cpu().float()[:U].reshape(U, -1, hd) for t in geom[NEW][c[0]][3][i])
         kw = uk.shape[1] * hd
-        h = C.rmsnorm(X, w.ln1, eps)
+        h = C.rmsnorm(X, torch.ones(X.shape[1]), eps)  # ln1 is inside wqkv
         k = C.apply_rope(C.rmsnorm((h @ w.wqkv[:, -2 * kw:-kw]).reshape(N, -1, hd), w.kn, eps), cos, sin)
         v = (h @ w.wqkv[:, -kw:]).reshape(N, -1, hd)
         q = C.apply_rope(C.rmsnorm((h[tok] @ w.wqkv[:, :-2 * kw]).reshape(len(tok), -1, hd), w.qn, eps), cos[tok], sin[tok])

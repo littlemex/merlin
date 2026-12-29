@@ -309,8 +309,7 @@ def gen_sampled_body(x, den, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn,
 class SplitW(NamedTuple):
     """The gen weights of one layer for a rank that holds whole tokens: all heads and all FFN features."""
 
-    ln1: torch.Tensor  # [H]
-    wqkv: torch.Tensor  # [H, tp * (nq + 2 nkv) * hd]: wq of all heads, then wk, then wv
+    wqkv: torch.Tensor  # [H, tp * (nq + 2 nkv) * hd]: wq of all heads, then wk, then wv; ln1 multiplied into the rows
     qn: torch.Tensor  # [hd]
     kn: torch.Tensor  # [hd]
     wo: torch.Tensor  # [H, H]
@@ -323,18 +322,25 @@ class SplitW(NamedTuple):
 
         w = shards[0]
         cat = lambda f, dim: torch.cat([getattr(s, f) for s in shards], dim)  # noqa: E731
-        return cls(w.ln1, torch.cat([cat(f, 1) for f in ("wq", "wk", "wv")], 1), w.qn, w.kn, cat("wo", 0), w.ln2,
+        wqkv = torch.cat([cat(f, 1) for f in ("wq", "wk", "wv")], 1)
+        return cls((wqkv.to(torch.float32) * w.ln1.to(torch.float32)[:, None]).to(wqkv.dtype), w.qn, w.kn, cat("wo", 0), w.ln2,
                    pack_mlp(cat("wg", 1), cat("wu", 1), cat("wd", 0)))
 
 
-def split_qkv(x, w: SplitW, cos, sin, hd: int, kvw: int, eps: float):
-    """Own tokens x [n, H] -> q [n, nq hd], k, v [n, kvw = nkv hd] of all heads after QK norm and RoPE."""
-    n = x.shape[0]
-    y = C.rmsnorm(x, w.ln1, eps) @ w.wqkv
+def split_project(x, w: SplitW, kvw: int, eps: float):
+    """Own tokens x [n, H] -> q [n, nq hd], k, v [n, kvw = nkv hd] of all heads; q and k before their norm and RoPE, v final.
+
+    The input norm is r * x * ln1 (r [n, 1]: 1 / rms of each token). ln1 is inside the weight; v takes r after its projection; q and k
+    need none, because their own norm divides it out (up to eps)."""
+    r = torch.rsqrt(x.to(torch.float32).pow(2).mean(-1, keepdim=True) + eps)
+    y = x @ w.wqkv
     c = y.shape[1] - 2 * kvw
-    q, k = (C.apply_rope(C.rmsnorm(t.reshape(n, -1, hd), f, eps), cos, sin).reshape(n, -1)
-            for t, f in ((y[:, :c], w.qn), (y[:, c:c + kvw], w.kn)))
-    return q, k, y[:, c + kvw:]
+    return y[:, :c], y[:, c:c + kvw], (y[:, c + kvw:] * r).to(x.dtype)
+
+
+def norm_rope(t, w, cos, sin, eps: float):
+    """QK norm and RoPE of t [n, heads * hd]."""
+    return C.apply_rope(C.rmsnorm(t.reshape(t.shape[0], -1, w.shape[0]), w, eps), cos, sin).reshape(t.shape)
 
 
 def split_mlp(x, ln2, wm, *add):
@@ -358,9 +364,9 @@ def gen_split_body(x, den, cos, sin, und_k, und_v, kmask, qmask, *w, hd: int, ep
     und_k, und_v [S, nkv hd]: all KV heads (``und_all_body``)."""
     w = SplitW(*w)
     kvw = und_k.shape[1]
-    q, k, v = split_qkv(x, w, cos, sin, hd, kvw, eps)
-    kv = _gather(torch.cat([k, v], 1))
-    oT, d = _GEN_ATTN_OWN(q.t().contiguous(), torch.cat([und_k, kv[:, :kvw]], 0).t().contiguous(),
+    q, k, v = split_project(x, w, kvw, eps)
+    kv = _gather(torch.cat([norm_rope(k, w.kn, cos, sin, eps), v], 1))
+    oT, d = _GEN_ATTN_OWN(norm_rope(q, w.qn, cos, sin, eps).t().contiguous(), torch.cat([und_k, kv[:, :kvw]], 0).t().contiguous(),
                           torch.cat([und_v, kv[:, kvw:]], 0).contiguous(), kmask, qmask)
     return split_finish(x, oT.t(), w), torch.cat([den[1:], d.amax().reshape(1)])
 
@@ -508,7 +514,7 @@ class TPEngine:
             assert EPS == cfg.rms_norm_eps, (EPS, cfg.rms_norm_eps)
             for i, own in enumerate(self.gen_w):
                 w = SplitW.of([load_path(src, cfg, i, GEN, BF16, tp, r) for r in range(tp)])
-                self.split_w.append(SplitW(*[getattr(own, f) if f in own._fields and f != "wo" else t.contiguous().to(self.dev)
+                self.split_w.append(SplitW(*[getattr(own, f) if f in ("qn", "kn", "ln2") else t.contiguous().to(self.dev)
                                              for f, t in zip(w._fields, w)]))
         vs = cfg.vocab_size // tp
         self.lm = src.get_slice("lm_head.weight", 0, rank * vs, (rank + 1) * vs).t().to(BF16).contiguous().to(self.dev)
