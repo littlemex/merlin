@@ -48,8 +48,7 @@ def _main(rank, world, a):
         q, k = C.apply_rope(C.rmsnorm(q, w.qn, eps), cos, sin), C.apply_rope(C.rmsnorm(k, w.kn, eps), cos, sin)
         oT, d = E.attn_nki(q, k, v, und_k, und_v, kmask, E._GEN_ATTN_SAMPLED)
         o = a2a(oT.t().reshape(world, n, -1))
-        x = x + o.permute(1, 0, 2).reshape(n, -1) @ w.wo
-        return E.split_mlp(x, w.ln2, w.wm), torch.cat([den[1:], d.amax().reshape(1)])
+        return E.split_finish(x, o.permute(1, 0, 2).reshape(n, -1), w), torch.cat([den[1:], d.amax().reshape(1)])
 
     old_g = eng._comp(old_body)
     old_w = []
@@ -65,11 +64,16 @@ def _main(rank, world, a):
         from ..model.reference import Cosmos3Omni
         from ..model.weights import Source, load_heads
 
+        heads = load_heads(Source(a[0]), cfg, with_lm_head=False)
+        fx = torch.load(a[1], weights_only=False)["calls"]
+        gold = torch.load(a[1].replace(".pt", "_fp32.pt"), weights_only=False)
         drv = Driver(eng, world)
-        try:
-            m = Cosmos3Omni(cfg, load_heads(Source(a[0]), cfg, with_lm_head=False), DeviceBackbone(drv), cache_und=True)
-            for kw, _ in torch.load(a[1], weights_only=False)["calls"]:
-                m(**kw)
+        try:  # the real calls through the driver, against the FP32 CPU reference
+            m = Cosmos3Omni(cfg, heads, DeviceBackbone(drv), cache_und=True)
+            for i, (kw, _) in enumerate(fx):
+                out = m(**kw)
+                out = (out[0][0] if isinstance(out, tuple) else out.sample[0]).float()
+                say(f"CALL {i} one all-gather: error against FP32 {float((out - gold[i]).norm() / gold[i].norm()):.5f}")
         finally:
             drv.stop()
     else:

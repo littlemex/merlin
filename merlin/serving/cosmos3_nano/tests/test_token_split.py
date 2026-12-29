@@ -51,10 +51,10 @@ def test_four_ranks_give_the_unsplit_layer(monkeypatch):
 
     def mlp(xT, ln2, wm):  # the kernel's contract
         h = xT.t()
-        return torch.stack([xT, C.mlp(C.rmsnorm(h, ln2, 1e-6), C.PathW(*[None] * 8, *unpack_mlp(wm))).t()])
+        return torch.stack([0 * xT, C.mlp(C.rmsnorm(h, ln2, 1e-6), C.PathW(*[None] * 8, *unpack_mlp(wm))).t()])
 
     monkeypatch.setattr(E, "_GEN_MLP", mlp)
-    y = torch.cat([E.split_mlp(p + b @ sw.wo, sw.ln2, sw.wm) for p, b in zip(x.chunk(TP), o.chunk(TP))])
+    y = torch.cat([E.split_finish(p, b, sw) for p, b in zip(x.chunk(TP), o.chunk(TP))])
     assert torch.allclose(y, C.finish_layer(x, o, w, 1e-6, None), atol=1e-4)
 
 
@@ -74,7 +74,7 @@ def test_mlp_kernel(n, monkeypatch):
     monkeypatch.setattr(E, "_GEN_MLP", _kernel())
     y = E.split_mlp(x, w.ln2, pack_mlp(w.wg, w.wu, w.wd)).float()
     d = C.mlp(C.rmsnorm(x.float(), w.ln2.float(), 1e-6), C.PathW(*[t.float() for t in w]))
-    assert float((y - x.float() - d).norm() / d.norm()) < 2e-2
+    assert float((y - d).norm() / d.norm()) < 1e-2
 
 
 @sim
@@ -84,7 +84,7 @@ def test_self_test(monkeypatch):
     monkeypatch.setattr(E, "_gather", lambda t: t)  # one rank
     run = lambda: E.split_self_test(lambda f: f, torch.device("cpu"), 0, 1, 256, 64, w.ln2, wm, 1e-6)  # noqa: E731
     monkeypatch.setattr(E, "_GEN_MLP", fn)
-    assert run() < 2e-2
+    assert run() < 1e-2
     monkeypatch.setattr(E, "_GEN_MLP", lambda *a: fn(*a) * 1.05)
     with pytest.raises(RuntimeError, match="MLP kernel"):
         run()
