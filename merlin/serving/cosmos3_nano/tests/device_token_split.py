@@ -1,7 +1,7 @@
 """On the device (TP=4): the parts of a gen layer whose tokens are split over the ranks everywhere but in the attention
 kernel (two all-to-alls), against today's parts (two all-reduces). Real weights of one layer, 93-frame shapes. Not a pytest file.
 
-    COSMOS3_GEN_ATTN_NKI=1 COSMOS3_GEN_AR_BF16=1 python -m merlin.serving.cosmos3_nano.tests.device_token_split MODEL PORT [EVAL_DIR]
+    COSMOS3_GEN_ATTN_NKI=1 COSMOS3_GEN_AR_BF16=1 python -m merlin.serving.cosmos3_nano.tests.device_token_split MODEL PORT [EVAL_DIR [shapes]]
 """
 
 import statistics
@@ -126,6 +126,55 @@ def _main(rank, world, a):
         "finish_4": (lambda oT, *y: finish_4(back(oT), *y), [oT, x_own, mine.ln2, *four("wo", "wg", "wu", "wd")]),
         "finish_full": (lambda oT, *y: finish_full(back(oT), *y), [oT, x_own, mine.ln2, F["wo"], F["wg"], F["wu"], F["wd"]]),
     }
+    if a[3]:
+        # matmul shapes: h [n, 4096], weights as four shards / one matrix, stored [in, out] or [out, in] ("T")
+        T = {f: [d(getattr(w, f).t()) for w in host] for f in ("wo", "wg", "wu", "wd")}
+        TF = {f: d(full[f].t()) for f in ("wo", "wg", "wu", "wd")}
+        G4 = [d(rnd(n, 3072)) for _ in range(4)]
+        GF = d(torch.cat([t.cpu() for t in G4], 1))
+        s4 = lambda *fs: [t for f in fs for t in T[f]]  # noqa: E731
+        bsum = lambda ts: ts[0] + ts[1] + ts[2] + ts[3]  # noqa: E731
+
+        def mlp_t(h, w):  # gate and up with the weights as rows, down as before; w: 4 wgT, 4 wuT, 4 wd
+            hT = h.t().contiguous()
+            return [(silu(w[r] @ hT) * (w[4 + r] @ hT)).t() @ w[8 + r] for r in range(4)]
+
+        def mlp_tt(h, w):  # all three with the weights as rows
+            hT = h.t().contiguous()
+            return [w[8 + r] @ (silu(w[r] @ hT) * (w[4 + r] @ hT)) for r in range(4)]
+
+        def fin(mlp, add):
+            def f(oT, x, ln2, *w):
+                o = back(oT)
+                x = x + add([o[r] @ w[r] for r in range(4)])
+                y = add(mlp(norm(x, ln2), w[4:]))
+                return x + (y.t() if y.shape[0] != n else y)
+            return f
+
+        def mlp_4(h, w):
+            return [(silu(h @ w[r]) * (h @ w[4 + r])) @ w[8 + r] for r in range(4)]
+
+        cases = {
+            "gate_now": (lambda h, a, b: silu(h @ a) * (h @ b), [x_all, mine.wg, mine.wu]),
+            "gate_4": (lambda h, *w: tuple(silu(h @ w[r]) * (h @ w[4 + r]) for r in range(4)), [x_own, *four("wg", "wu")]),
+            "gate_full": (lambda h, a, b: silu(h @ a) * (h @ b), [x_own, F["wg"], F["wu"]]),
+            "gate_T4": (lambda h, *w: [(hT := h.t().contiguous())] and tuple(silu(w[r] @ hT) * (w[4 + r] @ hT) for r in range(4)),
+                        [x_own, *s4("wg", "wu")]),
+            "gate_Tfull": (lambda h, a, b: [(hT := h.t().contiguous())] and silu(a @ hT) * (b @ hT), [x_own, TF["wg"], TF["wu"]]),
+            "down_now": (lambda g, w: g @ w, [d(rnd(N, 3072)), mine.wd]),
+            "down_4": (lambda *w: total([w[r] @ w[4 + r] for r in range(4)]), [*G4, *four("wd")]),
+            "down_4b": (lambda *w: bsum([w[r] @ w[4 + r] for r in range(4)]), [*G4, *four("wd")]),
+            "down_full": (lambda g, w: g @ w, [GF, F["wd"]]),
+            "down_T4b": (lambda *w: bsum([w[4 + r] @ w[r].t() for r in range(4)]), [*G4, *s4("wd")]),
+            "down_Tfull": (lambda g, w: w @ g.t(), [GF, TF["wd"]]),
+            "oproj_now": (lambda oT, w: oT.t() @ w, [oT, mine.wo]),
+            "oproj_4b": (lambda o, *w: bsum([o[r] @ w[r] for r in range(4)]), [o4, *four("wo")]),
+            "oproj_full": (lambda o, w: o.permute(1, 0, 2).reshape(n, -1) @ w, [o4, F["wo"]]),
+            "finish_now": (lambda *y: finish_now(E._ar_native, *y), [x_all, oT, *mine]),
+            "finish_4b": (fin(mlp_4, bsum), [oT, x_own, mine.ln2, *four("wo", "wg", "wu", "wd")]),
+            "finish_T": (fin(mlp_t, bsum), [oT, x_own, mine.ln2, *four("wo"), *s4("wg", "wu"), *four("wd")]),
+            "finish_TT": (fin(mlp_tt, bsum), [oT, x_own, mine.ln2, *four("wo"), *s4("wg", "wu", "wd")]),
+        }
     fail = []
 
     def chain(f, args, m):
@@ -193,4 +242,4 @@ if __name__ == "__main__":
     from ..neuron.launch import spawn
 
     argv = sys.argv[1:]
-    sys.exit(spawn(_main, [0, 1, 2, 3], int(argv[1]), [argv[0], None, argv[2] if len(argv) > 2 else ""]))
+    sys.exit(spawn(_main, [0, 1, 2, 3], int(argv[1]), [argv[0], None, argv[2] if len(argv) > 2 else "", len(argv) > 3]))
