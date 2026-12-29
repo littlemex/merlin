@@ -13,10 +13,15 @@
 Two passes over the keys per block of up to 512 queries. Pass 1 finds every query's largest score: S^T = K Q^T has the
 keys on the partitions, so it keeps an elementwise maximum over the key tiles and reduces that one [128, 512] tile over
 the partitions through a transpose. Pass 2 recomputes S^T, adds ones^T @ (-max / 128) to it in PSUM, takes
-E = exp(S - max) in BF16 and accumulates V^T E and the row sums ones^T E. The maximum is needed: on real activations the row maxima of this model reach 1072 (T2I 480p), far outside
-what a fixed exp offset covers. The key mask is a per-partition bias, so padding costs nothing. PE work per 128 keys x
+E = exp(S - max) in BF16 and accumulates V^T E and the row sums ones^T E. The maximum is needed: on real activations the
+row maxima of this model reach 1227 (93 frames), far outside what a fixed exp offset covers. The key mask is a per-partition bias, so padding costs nothing. PE work per 128 keys x
 512 queries: five matmuls. The last two (the subtraction and the row sums) replace vector engine passes, which bounded
 the kernel; the subtraction gives the gain, the row sums time the same as split over the vector and GpSimd engines.
+
+The two passes are pipelined over the blocks of all query heads that share a KV head: one loop over the key tiles
+issues pass 2 of a block (mostly tensor engine) and pass 1 of the next block (mostly vector engine) together. Each
+block keeps its own query, maximum, shift and accumulator tiles, and its own width (the last block of a head may be
+short). The arithmetic of a block is that of running the passes one after the other.
 
 Every matmul sets ``accumulate`` explicitly, transposes included (hence ``_transpose`` instead of nisa.nc_transpose, which
 cannot): neuronx-cc 2.28 refuses a program that mixes set and unset flags (NCC_ILMM003), and the layer graph around the
@@ -45,21 +50,36 @@ def gen_attn(qT, kT, v, kbias):
         """dst [128, 128] (PSUM) = src^T, bit exact."""
         nisa.nc_matmul(dst=dst, stationary=src, moving=eye, is_transpose=True, accumulate=False)
 
-    def _row_max(qn, qh, kh, bias, eye, nk, f32, bf16):
+    # A block is one head and up to 512 queries: (h, q0, qn, qh).
+    def _load(h, q0):
+        qn = min(QT, N - q0)
+        qh = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=qh[:, 0:qn], src=qT[h * HD:(h + 1) * HD, q0:q0 + qn])
+        return h, q0, qn, qh
+
+    def _score(block, j):
+        """S^T = K_j Q^T, unscaled, in a new PSUM tile."""
+        _, _, qn, qh = block
+        s = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)
+        nisa.nc_matmul(dst=s[:, 0:qn], stationary=kh[:, j * P:(j + 1) * P], moving=qh[:, 0:qn], accumulate=False)
+        return s
+
+    def _max_step(block, j, s, top):
+        """Pass 1, key tile j: top = max(top, S + mask)."""
+        qn = block[2]
+        if j == 0:
+            nisa.tensor_scalar(dst=top[:, 0:qn], data=s[:, 0:qn], op0=nl.add, operand0=bias[:, j:j + 1])
+        else:
+            nisa.scalar_tensor_tensor(dst=top[:, 0:qn], data=s[:, 0:qn], op0=nl.add, operand0=bias[:, j:j + 1],
+                                      op1=nl.maximum, operand1=top[:, 0:qn])
+
+    def _max_finish(block, top):
         """-max / 128 over the real keys of q . k (unscaled), per query, the same value on every partition:
         [128, qn] bf16. ones^T @ it is -max, exact: the 128 equal terms carry 8 significant bits each."""
-        top = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
-        for j in range(nk):
-            s = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)
-            nisa.nc_matmul(dst=s[:, 0:qn], stationary=kh[:, j * P:(j + 1) * P], moving=qh[:, 0:qn], accumulate=False)
-            if j == 0:
-                nisa.tensor_scalar(dst=top[:, 0:qn], data=s[:, 0:qn], op0=nl.add, operand0=bias[:, j:j + 1])
-            else:
-                nisa.scalar_tensor_tensor(dst=top[:, 0:qn], data=s[:, 0:qn], op0=nl.add, operand0=bias[:, j:j + 1],
-                                          op1=nl.maximum, operand1=top[:, 0:qn])
         # Reduce over the partitions. The transposes are bf16: round the maximum to bf16 first; exp(S - max) only needs
         # a value near it (|error| <= 2^-9 relative: 1072 * sqrt(128) / 512 = 24 unscaled, 2.1 in the exponent), and
         # the same value scales every key of the query, so the softmax is unchanged.
+        qn = block[2]
         out = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
         tb = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
         nisa.tensor_copy(dst=tb[:, 0:qn], src=top[:, 0:qn])
@@ -75,24 +95,42 @@ def gen_attn(qT, kT, v, kbias):
             nisa.tensor_scalar(dst=out[:, c:c + P], data=back, op0=nl.multiply, operand0=-1.0 / P)
         return out
 
-    def _chunk(oT, h, q0, qn, qh, kh, vh, bias, ones, eye, nk, inv_sqrt, f32, bf16):
-        """One head, one block of up to 512 queries, all keys."""
-        acc = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # o^T (unnormalised) [d, q]
-        shift = _row_max(qn, qh, kh, bias, eye, nk, f32, bf16)
-        den = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # row sums, the same on every partition
-        for j in range(nk):
-            s = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)
-            nisa.nc_matmul(dst=s[:, 0:qn], stationary=kh[:, j * P:(j + 1) * P], moving=qh[:, 0:qn], accumulate=False)
-            e = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
-            nisa.nc_matmul(dst=s[:, 0:qn], stationary=ones, moving=shift[:, 0:qn], accumulate=True)  # s - max, in PSUM
-            nisa.activation(dst=e[:, 0:qn], op=nl.exp, data=s[:, 0:qn], scale=inv_sqrt, bias=bias[:, j:j + 1])
-            nisa.nc_matmul(dst=acc[:, 0:qn], stationary=vh[:, j, :], moving=e[:, 0:qn], accumulate=(j > 0))
-            nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones, moving=e[:, 0:qn], accumulate=(j > 0))
+    def _soft_step(block, j, s, shift, acc, den):
+        """Pass 2, key tile j: E = exp(S - max); acc += V_j^T E; den += ones^T E."""
+        qn = block[2]
+        nisa.nc_matmul(dst=s[:, 0:qn], stationary=ones, moving=shift[:, 0:qn], accumulate=True)  # s - max, in PSUM
+        e = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
+        nisa.activation(dst=e[:, 0:qn], op=nl.exp, data=s[:, 0:qn], scale=inv_sqrt, bias=bias[:, j:j + 1])
+        nisa.nc_matmul(dst=acc[:, 0:qn], stationary=vh[:, j, :], moving=e[:, 0:qn], accumulate=(j > 0))
+        nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones, moving=e[:, 0:qn], accumulate=(j > 0))
+
+    def _soft_finish(block, acc, den):
+        h, q0, qn, _ = block
         rc = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
         nisa.reciprocal(dst=rc[:, 0:qn], data=den[:, 0:qn])
         out = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=out[:, 0:qn], data1=acc[:, 0:qn], data2=rc[:, 0:qn], op=nl.multiply)
         nisa.dma_copy(dst=oT[h * HD:(h + 1) * HD, q0:q0 + qn], src=out[:, 0:qn])
+
+    def _pipeline(blocks):
+        """All blocks (h, q0) that share the loaded K and V. One loop over the keys runs pass 2 of a block and pass 1
+        of the next one, so that the vector engine (maxima) works while the tensor engine does the matmuls."""
+        nxt = _load(*blocks[0])
+        top = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
+        for j in range(nk):
+            _max_step(nxt, j, _score(nxt, j), top)
+        for i in range(len(blocks)):
+            cur, shift = nxt, _max_finish(nxt, top)
+            nxt = _load(*blocks[i + 1]) if i + 1 < len(blocks) else None
+            top = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
+            acc = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # o^T (unnormalised) [d, q]
+            den = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # row sums, the same on every partition
+            for j in range(nk):
+                s = _score(cur, j)
+                if nxt is not None:
+                    _max_step(nxt, j, _score(nxt, j), top)
+                _soft_step(cur, j, s, shift, acc, den)
+            _soft_finish(cur, acc, den)
 
     f32, bf16 = nl.float32, nl.bfloat16
     N, M = qT.shape[1], kT.shape[1]
@@ -119,10 +157,5 @@ def gen_attn(qT, kT, v, kbias):
             continue
         nisa.dma_copy(dst=kh, src=kT[kv * HD:(kv + 1) * HD, 0:M])
         nisa.dma_copy(dst=vh, src=v.ap(pattern=[[nkv * HD, P], [P * nkv * HD, nk], [1, HD]], offset=kv * HD))
-        for h in range(kv * g, (kv + 1) * g):
-            for q0 in range(0, N, QT):
-                qn = min(QT, N - q0)
-                qh = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
-                nisa.dma_copy(dst=qh[:, 0:qn], src=qT[h * HD:(h + 1) * HD, q0:q0 + qn])
-                _chunk(oT, h, q0, qn, qh, kh, vh, bias, ones, eye, nk, inv_sqrt, f32, bf16)
+        _pipeline([(h, q0) for h in range(kv * g, (kv + 1) * g) for q0 in range(0, N, QT)])
     return oT
