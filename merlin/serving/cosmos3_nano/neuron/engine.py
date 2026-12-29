@@ -66,6 +66,7 @@ DEN_LIMIT = 1.0e30
 # NRT queues at most ~63 executions per core: wait on the output of the launch LAG back (never the newest), which
 # bounds the queue without draining it (method from glm5_flash's engine). 12 overflowed in ar_prefill.
 LAG = 4
+IN_BUFS = 4  # padded lengths whose input buffers (host) are kept
 
 
 def wait(t) -> None:
@@ -581,6 +582,7 @@ class TPEngine:
         # handle -> ((cos, sin), (query mask, cos^T, sin^T), all of the own tokens, und K/V of all heads per layer, key mask)
         self.split_geom: dict[str, tuple] = {}
         self.ar = None  # AR decode state
+        self.in_bufs: OrderedDict[int, tuple] = OrderedDict()  # padded length -> (``_rows``' host buffer, N)
         self.row0 = torch.zeros(1, dtype=torch.int64).to(self.dev)
         self._pend: deque = deque()
 
@@ -635,6 +637,29 @@ class TPEngine:
             return t
         pad = torch.full((n - t.shape[0],) + tuple(t.shape[1:]), value, dtype=t.dtype)
         return torch.cat([t, pad], 0)
+
+    def _rows(self, x: torch.Tensor, Nb: int) -> torch.Tensor:
+        """``in_g``'s input [Nb, C + 2] on the device from the vision rows x [N, C + 1]: a column of ones after the patch,
+        zero rows after N. Written in one pass into a host buffer kept per padded length; every real row is overwritten, and
+        ``.to`` has copied the buffer when it returns. One thread: all ranks do this at the same moment, with more torch
+        threads (17) than CPUs (12), and the slowest rank holds up the first all-reduce (5 to 8 ms against 2)."""
+        N, c = x.shape[0], x.shape[1] - 1
+        host, n = self.in_bufs.pop(Nb, (None, N))
+        threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            if host is None or n != N or host.shape[1] != c + 2:
+                host = torch.zeros(Nb, c + 2, dtype=BF16)
+                host[:N, c] = 1
+            host[:N, :c] = x[:, :c]
+            host[:N, c + 1:] = x[:, c:]
+            out = host.to(self.dev, copy=True)
+        finally:
+            torch.set_num_threads(threads)
+        self.in_bufs[Nb] = (host, N)
+        while len(self.in_bufs) > IN_BUFS:
+            self.in_bufs.popitem(last=False)
+        return out
 
     def und(self, handle: str, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
         """Run the und tower on the prompt (host tensors), keep its per-layer K/V under ``handle``. -> h [U, H]."""
@@ -741,23 +766,18 @@ class TPEngine:
                 self.split_geom[handle] = self._split_geometry(handle, cos, sin, N)
         n0, cd, sd, md = self.gen_geom[handle]
         assert n0 == N, (n0, N)
-        if t_emb is None:
-            rows, td = self._pad(x.to(BF16), Nb), None
-        else:
-            c = x.shape[1] - 1
-            rows = self._pad(torch.cat([x[:, :c], torch.ones(N, 1, dtype=BF16), x[:, c:]], 1), Nb)
-            td = t_emb.to(self.dev)
+        td = None if t_emb is None else t_emb.to(self.dev)
 
-        def embed(rows):
-            p = rows.to(self.dev)
+        def embed(x, n):  # some rows of the call's input, padded to n
             if td is None:
-                return p
+                return self._pad(x.to(BF16), n).to(self.dev)
+            p = self._rows(x, n)
             h = self._throttle(self.in_g(p, td, *self.in_dev))
             self._check("proj_in", h, self._in_host, p, td)
             return h
 
         n, S = split_lengths(N, U, self.tp)
-        xd = embed(rows[self.rank * n:(self.rank + 1) * n].contiguous() if split else rows)
+        xd = embed(x[self.rank * n:(self.rank + 1) * n], n) if split else embed(x, Nb)
         pred = None
         if G > 1:
             for g in range(0, self.L, G):
@@ -786,7 +806,7 @@ class TPEngine:
                 # on "meta" (compiling ahead) there is no value to read: trace the fallback too
                 if den.device.type == "meta" or self._sampled_failed(den):
                     self.reruns += 1
-                    xd, pred = layers(embed(rows) if split else x0), None
+                    xd, pred = layers(embed(x, Nb) if split else x0), None
             else:
                 xd = layers(xd)
         if t_emb is not None:
