@@ -119,3 +119,23 @@ def _cached_conv(conv, x, cache, idx):
     cache[i] = keep
     idx[0] += 1
     return y
+
+
+def build_decoder(model: str, rank: int = 0, world: int = 1):
+    """This rank's decoder for ``launch.spawn``: every rank calls ``decode(z)`` with the same z; rank 0 returns the clip,
+    the others may return None. Today rank 0 decodes alone on its logical core."""
+    if rank != 0:
+        return _Idle()
+    import libtorch_neuronx_lite  # noqa: F401  registers the "neuron" device
+    from diffusers import AutoencoderKLWan
+    from libtorch_neuronx_lite.compile.native_backend import register
+
+    vae = AutoencoderKLWan.from_pretrained(model, subfolder="vae", torch_dtype=torch.bfloat16).eval()
+    backend = register()
+    return WanDecoder(vae, torch.device("neuron:0"),
+                      lambda f: torch.compile(f, backend=backend, fullgraph=True, dynamic=False))
+
+
+class _Idle:
+    def decode(self, z):
+        return None
