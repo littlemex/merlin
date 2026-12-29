@@ -43,9 +43,15 @@ def _run(q, k, v, keep):
 
 
 @pytest.mark.parametrize("big", [1.0, 90.0])  # 90: row maxima up to several hundred, as on real activations
-@pytest.mark.parametrize("N,U,Ub,n", [(128, 100, 128, 64), (640, 70, 128, 577), (1024, 128, 128, 1024)])
-def test_matches_attend(N, U, Ub, n, big):
-    q, k, v, keep = _inputs(N, U, Ub, n, seed=N)
+@pytest.mark.parametrize("N,U,Ub,n,nq", [
+    (128, 100, 128, 64, 8),  # one block per head: the pipeline runs across the heads only
+    (128, 100, 128, 64, 2),  # one block per program: no partner at all
+    (640, 70, 128, 577, 8),  # two blocks, the last one short: neighbours of different widths both ways
+    (1024, 128, 128, 1024, 8),  # two full blocks
+    (1280, 70, 128, 1200, 8),  # three blocks, the last one short
+])
+def test_matches_attend(N, U, Ub, n, nq, big):
+    q, k, v, keep = _inputs(N, U, Ub, n, seed=N, nq=nq)
     q[: N // 2] *= big
     out = _run(q, k, v, keep).float()
     f32 = C.attend(q.float(), k.float(), v.float(), keep[None])
