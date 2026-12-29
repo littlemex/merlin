@@ -25,6 +25,7 @@ denoising step's gen pass reads them, so the und tower runs once per prompt inst
 from __future__ import annotations
 
 import os
+import time
 from collections import OrderedDict, deque
 
 import torch
@@ -439,15 +440,20 @@ class TPEngine:
             self.gen_geom.pop(self.und_kv.popitem(last=False)[0], None)
         return xd
 
-    def _sampled_self_test(self, Nb: int, Ub: int) -> None:
-        """Once per shape, before the first layer runs at it: that call compiles its graphs and is never a timed one."""
+    def _sampled_self_test(self, Nb: int, Ub: int, exact) -> None:
+        """Once per shape, before the first layer runs at it: that call compiles its graphs and is never a timed one.
+        Then one launch of ``exact``, a layer with the exact kernel, so that the fallback's graph is compiled and loaded
+        now and not at the first overflow. All layers share that graph."""
         if (Nb, Ub) in self._sampled_ok:
             return
         cfg = self.cfg
         err = gen_attn_sampled_self_test(self._comp, self.dev, cfg.num_attention_heads // self.tp,
                                          cfg.num_key_value_heads // self.tp, cfg.head_dim, Nb, Ub)
+        t0 = time.perf_counter()
+        wait(exact())
         self._sampled_ok.add((Nb, Ub))
-        self.log(f"rank {self.rank}: sampled gen attention self-test at {Nb} x {Ub + Nb}: relative error {err:.2e}")
+        self.log(f"rank {self.rank}: sampled gen attention self-test at {Nb} x {Ub + Nb}: relative error {err:.2e}; "
+                 f"fallback layer ready in {time.perf_counter() - t0:.1f} s")
 
     def _sampled_failed(self, den: torch.Tensor) -> bool:
         """Did any softmax row sum of this call exceed DEN_LIMIT (or is NaN) on any rank? The ranks agree on the
@@ -508,7 +514,8 @@ class TPEngine:
                 return xd
 
             if nki and Nb > GEN_SAMPLED_MIN:
-                self._sampled_self_test(Nb, Ub)
+                self._sampled_self_test(
+                    Nb, Ub, lambda: self.gen_gs[nki](xd, cd, sd, *kv[0], md, *self.gen_w[0]))
                 x0, den = xd, self.den0
                 for w, (k, v) in zip(self.gen_w, kv):
                     xd, den = self._throttle(self.gen_smp_g(xd, den, cd, sd, k, v, md, *w))
