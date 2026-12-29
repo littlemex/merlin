@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 import time
+from datetime import timedelta
 
 
 def _worker(main, rank, cores, port, args):
@@ -31,7 +32,9 @@ def _worker(main, rank, cores, port, args):
     import torch.distributed as dist
 
     torch.set_num_threads(8 if rank == 0 else 3)  # rank 0 runs the host pipeline; followers only drive the device
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    # The other ranks wait in gloo while one rank compiles (the VAE decoder: many minutes): not gloo's default of 30 minutes.
+    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world,
+                            timeout=timedelta(seconds=int(os.environ["NEURON_LIBTORCH_COMPILATION_TIMEOUT"])))
     if world > 1:
         from libtorch_neuronx_lite.parallel.replica_mesh import register_mesh
 
