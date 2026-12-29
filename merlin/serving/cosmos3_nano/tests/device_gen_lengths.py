@@ -123,7 +123,6 @@ def _main(rank, world, a):
             for s in lengths:
                 y = eng.gather_g(eng.gen_split_g(xs[s], eng.den0, *args(i, s))[0]).cpu()[tok].float()
                 err[s] = float((y - ref).norm() / (ref - X[tok].float()).norm())
-            dist.barrier()
             for _ in range(9):
                 for s in lengths:
                     t[s].append((chain(xs[s], args(i, s), 24) - chain(xs[s], args(i, s), 8)) / 16)
