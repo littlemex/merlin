@@ -5,6 +5,7 @@ for both the und and the gen pathway: ~7 GiB BF16) and the same compiled graphs:
 
   und_g   (x [Ub, H], cos, sin, PathW)                      -> x, k, v      causal und layer (prefill)
   gen_g   (x [Nb, H], cos, sin, und_k, und_v, kmask, PathW) -> x            gen layer over [und ; gen] keys
+  gen_smp_g (x, den, cos, ..., PathW)                       -> x, den       gen_g, sampled attention kernel (long calls, opt-in)
   gen_grp (x, cos, sin, kmask, *(und_k, und_v, PathW) per layer) -> x        GEN_GROUP gen layers, small calls (opt-in)
   dec_g   (x [1, H], cos, sin, pos, k_cache, v_cache, PathW)-> x            und layer, one token, KV cache in place
   head_g  (h [1, H], norm, lm_head shard)                   -> logits [V]   vocab-split head + all-gather
@@ -53,6 +54,11 @@ DEC_GROUP = 12
 GEN_SMALL = 512
 GEN_GROUP = 12
 GEN_SMALL_NKI = True
+# With COSMOS3_GEN_ATTN_NKI=1, gen calls above GEN_SAMPLED_MIN padded tokens take gen_attn_sampled_nki.py: three
+# matmuls instead of five, correct while every softmax row sum stays <= DEN_LIMIT. ``TPEngine.gen`` checks that and else computes the call
+# again with the exact kernel.
+GEN_SAMPLED_MIN = 2048
+DEN_LIMIT = 1.0e30
 # NRT queues at most ~63 executions per core: wait on the output of the launch LAG back (never the newest), which
 # bounds the queue without draining it (method from glm5_flash's engine). 12 overflowed in ar_prefill.
 LAG = 4
@@ -83,16 +89,16 @@ GEN_ATTN_NKI = os.environ.get("COSMOS3_GEN_ATTN_NKI", "0") == "1"
 
 
 def _make_gen_attn():
-    """Built at import time: defining an nki.jit kernel while dynamo traces fails."""
+    """(exact, sampled) kernels, built at import time: defining an nki.jit kernel while dynamo traces fails."""
     import nki
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-    from . import gen_attn_nki
+    from . import gen_attn_nki, gen_attn_sampled_nki
 
-    return wrap_nki(nki.jit(gen_attn_nki.gen_attn))[2]
+    return tuple(wrap_nki(nki.jit(m.gen_attn))[2] for m in (gen_attn_nki, gen_attn_sampled_nki))
 
 
-_GEN_ATTN = _make_gen_attn() if GEN_ATTN_NKI else None
+_GEN_ATTN, _GEN_ATTN_SAMPLED = _make_gen_attn() if GEN_ATTN_NKI else (None, None)
 
 
 def gen_attn_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int = 1024, Ub: int = 128) -> float:
@@ -117,6 +123,44 @@ def gen_attn_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int = 1024, Ub:
     if not err < 5e-3:  # NaN fails too
         raise RuntimeError(f"NKI gen attention self-test failed: relative error {err:.3e} against FP32 (limit 5e-3); "
                            f"kernel {o[0, :4].tolist()}, reference {ref[0, :4].tolist()}")
+    return err
+
+
+def gen_attn_sampled_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int, Ub: int) -> float:
+    """The sampled kernel at the shape about to be used, twice, on fixed inputs whose last 100 tokens are padding.
+    1. Rows it must get right (against FP32 ``C.attend`` on the host) without raising the alarm: random ones, one whose
+       largest key lies about 100 above the sampled ones, and a padded one that overflows.
+    2. The overflowing row as a real query: the row-sum output must exceed DEN_LIMIT.
+    Raises on a failure. On "meta" tensors it only traces the graph."""
+    from .gen_attn_nki import MASKED
+
+    g = torch.Generator().manual_seed(0)
+    M, n = Ub + N, N - 100
+    q = torch.randn(N, nq, hd, generator=g).to(BF16)
+    q[: N // 2] *= 30
+    k, v = (torch.randn(M, nkv, hd, generator=g).to(BF16) for _ in range(2))
+    keep = torch.arange(M) < M - 100
+    k[~keep], v[~keep] = 7.0, 100.0
+    peak = k[Ub + 5].repeat_interleave(nq // nkv, 0)  # not in the sample
+    q[3], q[N - 1] = 12 * peak, 40 * peak
+    bias = torch.where(keep, 0.0, MASKED).to(torch.float32)[:, None].to(dev)
+    kT, vd = k.reshape(M, nkv * hd).t().contiguous().to(dev), v.reshape(M, nkv * hd).to(dev)
+    fn = comp(lambda *a: _GEN_ATTN_SAMPLED(*a))
+    run = lambda: fn(q.reshape(N, nq * hd).t().contiguous().to(dev), kT, vd, bias)  # noqa: E731
+    o, den = run()
+    if den.device.type == "meta":
+        return 0.0
+    o, den = o.cpu().t().float()[:n], den.cpu()
+    ref = C.attend(q[:n].float(), k.float(), v.float(), keep[None], q_chunk=1024).reshape(n, nq * hd)
+    err, spike = (float((o[i] - ref[i]).norm() / ref[i].norm()) for i in (slice(None), 3))
+    q[N // 2] = 40 * peak
+    trip = run()[1].cpu()
+    if not (err < 5e-3 and spike < 2e-2 and bool((den <= DEN_LIMIT).all())) or bool((trip <= DEN_LIMIT).all()):
+        msg = (f"sampled gen attention self-test failed at {N} x {M}: relative error {err:.3e} (limit 5e-3), of the "
+               f"peaked row {spike:.3e} (limit 2e-2), largest row sum {float(den.max()):.3e} (limit {DEN_LIMIT:.0e}), "
+               f"with an overflowing row {float(trip.max()):.3e} (must be above it); kernel {o[0, :4].tolist()}, reference {ref[0, :4].tolist()}")
+        print(msg, flush=True)
+        raise RuntimeError(msg)
     return err
 
 
@@ -155,6 +199,22 @@ def gen_body(x, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn, kn, wo, ln2,
     return C.gen_layer(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar=ar, q_chunk=q_chunk)
 
 
+def gen_sampled_body(x, den, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int,
+                     eps: float, tp: int):
+    """``gen_body`` with the sampled kernel. ``den`` [layers] FP32: the largest softmax row sums of the last layers, newest
+    last; this layer's is shifted in."""
+    top = []
+
+    def kernel(*a):
+        o, d = _GEN_ATTN_SAMPLED(*a)
+        top.append(d.amax().reshape(1))
+        return o
+
+    w = C.PathW(ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd)
+    x = gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, gen_ar(x.shape[0]) if tp > 1 else None, kernel)
+    return x, torch.cat([den[1:], top[0]])
+
+
 def gen_group_body(x, cos, sin, kmask, *flat, hd: int, eps: float, tp: int, q_chunk: int, nki: bool = False):
     """Consecutive gen layers in one graph (one launch). ``flat``: per layer (und_k, und_v, 11 PathW tensors). Each
     layer consumes its all-reduce outputs before the next collective (TRN2_PITFALLS #1)."""
@@ -171,14 +231,15 @@ def gen_plan(nb: int, layers: int, nki: bool, small_nki: bool = GEN_SMALL_NKI, g
     return small_nki, group if layers % group == 0 else 1
 
 
-def gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar):
-    """``C.gen_layer`` with the attention kernel. kmask here is its FP32 per-key bias [M, 1] (``TPEngine.gen``)."""
+def gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar, kernel=None):
+    """``C.gen_layer`` with the attention kernel. kmask here is its FP32 per-key bias [M, 1] (``TPEngine.gen``).
+    ``kernel``: default the exact one."""
     q, k, v = C.project_qkv(x, w, cos, sin, hd, eps)
     n, nq, _ = q.shape
     kk, vv = torch.cat([und_k, k], 0), torch.cat([und_v, v], 0)
     m, nkv, _ = kk.shape
-    o = _GEN_ATTN(q.reshape(n, nq * hd).t().contiguous(), kk.reshape(m, nkv * hd).t().contiguous(),
-                  vv.reshape(m, nkv * hd).contiguous(), kmask)
+    o = (kernel or _GEN_ATTN)(q.reshape(n, nq * hd).t().contiguous(), kk.reshape(m, nkv * hd).t().contiguous(),
+                              vv.reshape(m, nkv * hd).contiguous(), kmask)
     return C.finish_layer(x, o.t(), w, eps, ar)
 
 
@@ -288,6 +349,7 @@ class TPEngine:
         self.und_g = comp(partial(und_body, **kw))
         # one compiled function per attention path (False: core.attend, True: the kernel)
         self.gen_gs = {n: comp(partial(gen_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
+        self.gen_smp_g = comp(partial(gen_sampled_body, **kw))
         self.gen_grp_gs = {n: comp(partial(gen_group_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
         self.gen_small = (GEN_SMALL_NKI, GEN_GROUP)
         self.dec_g = comp(partial(dec_body, **kw))
@@ -298,6 +360,10 @@ class TPEngine:
         self.in_g = comp(in_body)
         if GEN_ATTN_NKI:
             self._load_heads(src)
+        # sampled attention: one row sum per layer; the length is the config's, so that graphs do not depend on ``layers``
+        self.den0 = torch.zeros(cfg.num_hidden_layers, dtype=torch.float32).to(self.dev)
+        self._comp, self._sampled_ok = comp, set()  # (N, Ub) that passed the self-test
+        self.den_seen, self.reruns = 0.0, 0  # largest row sum of this rank's calls, calls computed again
         self.pred: torch.Tensor | None = None  # [Nb, C] prediction rows of the last gen from patches, on the device
         self.und_kv: OrderedDict[str, tuple] = OrderedDict()  # handle -> (per-layer [(k, v)], U, Ub)
         self.gen_geom: dict[str, tuple] = {}  # handle -> (N, cos, sin, key mask) on the device
@@ -373,6 +439,31 @@ class TPEngine:
             self.gen_geom.pop(self.und_kv.popitem(last=False)[0], None)
         return xd
 
+    def _sampled_self_test(self, Nb: int, Ub: int) -> None:
+        """Once per shape, before the first layer runs at it: that call compiles its graphs and is never a timed one."""
+        if (Nb, Ub) in self._sampled_ok:
+            return
+        cfg = self.cfg
+        err = gen_attn_sampled_self_test(self._comp, self.dev, cfg.num_attention_heads // self.tp,
+                                         cfg.num_key_value_heads // self.tp, cfg.head_dim, Nb, Ub)
+        self._sampled_ok.add((Nb, Ub))
+        self.log(f"rank {self.rank}: sampled gen attention self-test at {Nb} x {Ub + Nb}: relative error {err:.2e}")
+
+    def _sampled_failed(self, den: torch.Tensor) -> bool:
+        """Did any softmax row sum of this call exceed DEN_LIMIT (or is NaN) on any rank? The ranks agree on the
+        answer before anyone branches: they hold different heads, and must run the same collectives next."""
+        d = den.cpu()
+        bad = ~(d <= DEN_LIMIT)
+        self.den_seen = max(self.den_seen, float(d.max()))
+        flag = torch.tensor([int(bad.any())], dtype=torch.int32)
+        if self.tp > 1:
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        if bad.any():
+            layers = (bad.nonzero()[:, 0] - len(d) + self.L).tolist()
+            print(f"rank {self.rank}: sampled gen attention overflowed in layers {layers}; computing the call again "
+                  "with the exact kernel", flush=True)
+        return bool(flag.item())
+
     def gen(self, handle: str, x: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None,
             t_emb: torch.Tensor | None = None) -> torch.Tensor:
         """Gen tower over the gen tokens (host tensors) against the und K/V of ``handle``. -> h [N, H] (host,
@@ -405,16 +496,32 @@ class TPEngine:
             td = t_emb.to(self.dev)
             xd = self._throttle(self.in_g(p, td, *self.in_dev))
             self._check("proj_in", xd, self._in_host, p, td)
+        pred = None
         if G > 1:
             for g in range(0, self.L, G):
                 flat = [t for i in range(g, g + G) for t in (*kv[i], *self.gen_w[i])]
                 xd = self._throttle(self.gen_grp_gs[nki](xd, cd, sd, md, *flat))
         else:
-            gen_g = self.gen_gs[nki]
-            for w, (k, v) in zip(self.gen_w, kv):
-                xd = self._throttle(gen_g(xd, cd, sd, k, v, md, *w))
+            def layers(xd):
+                for w, (k, v) in zip(self.gen_w, kv):
+                    xd = self._throttle(self.gen_gs[nki](xd, cd, sd, k, v, md, *w))
+                return xd
+
+            if nki and Nb > GEN_SAMPLED_MIN:
+                self._sampled_self_test(Nb, Ub)
+                x0, den = xd, self.den0
+                for w, (k, v) in zip(self.gen_w, kv):
+                    xd, den = self._throttle(self.gen_smp_g(xd, den, cd, sd, k, v, md, *w))
+                if t_emb is not None:  # queued before the check, so that the device does not wait for the host
+                    pred = self._throttle(self.out_g(xd, *self.out_dev))
+                # on "meta" (compiling ahead) there is no value to read: trace the fallback too
+                if den.device.type == "meta" or self._sampled_failed(den):
+                    self.reruns += 1
+                    xd, pred = layers(x0), None
+            else:
+                xd = layers(xd)
         if t_emb is not None:
-            self.pred = self._throttle(self.out_g(xd, *self.out_dev))
+            self.pred = self._throttle(self.out_g(xd, *self.out_dev)) if pred is None else pred
             self._check("proj_out", self.pred, self._out_host, xd)
             return xd[:N]
         return xd.cpu()[:N]
