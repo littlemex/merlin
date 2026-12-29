@@ -12,8 +12,8 @@ for both the und and the gen pathway: ~7 GiB BF16) and the same compiled graphs:
   out_g   (h [Nb, H], norm, proj_out w, b)                  -> [Nb, 192]    gen final norm + proj_out (opt-in)
 
 One graph per (kind, shape bucket) is compiled once and called for every layer with that layer's weights.
-The only collectives are the FP32 all-reduces after the row-parallel o_proj / down_proj (2 per layer) and
-the head's all-gather. Rank 0 drives: it broadcasts each command over the gloo world group and every rank runs
+The only collectives are the all-reduces after the row-parallel o_proj / down_proj (2 per layer; FP32, or BF16 in
+long opt-in gen calls: ``gen_ar``) and the head's all-gather. Rank 0 drives: it broadcasts each command over the gloo world group and every rank runs
 the same graph sequence, so the in-graph collectives line up.
 
 Diffusion: the und K/V of a prompt are kept on the device under a key (``und`` returns a handle) and every
@@ -73,7 +73,7 @@ def bucket(n: int, buckets, align: int = 0, max_len: int = 0) -> int:
 
 
 # dtype of the gen pathway's two per-layer all-reduces. FP32 sums the four partial products exactly and rounds once;
-# BF16 halves the bytes and rounds at every ring hop. Opt-in until its accuracy is accepted.
+# BF16 halves the bytes and rounds at every ring hop. This flag turns BF16 on for every gen call; ``gen_ar`` has the rest.
 GEN_AR_BF16 = os.environ.get("COSMOS3_GEN_AR_BF16", "0") == "1"
 
 
@@ -131,6 +131,15 @@ def _ar_native(t):
     return fc.all_reduce(t, "sum", dist.group.WORLD)
 
 
+def gen_ar(nb: int, nki: bool):
+    """The all-reduce of a gen layer padded to ``nb`` tokens: BF16 on the kernel path above GEN_SMALL tokens, else FP32
+    (COSMOS3_GEN_AR_BF16=1: BF16 at every size and on both attention paths).
+    The BF16 sum is lossier. Measured on the two captured 93-frame calls (9472 tokens, 36 layers), FP32 -> BF16: relative
+    L2 error against the FP32 CPU reference 0.01365 -> 0.01384 and 0.01417 -> 0.01438 (+1.5%), output moved by up to 0.0089,
+    ranks bit-identical, 80 to 86 ms less of ~1010 ms per call."""
+    return _ar_native if GEN_AR_BF16 or (nki and nb > GEN_SMALL) else _ar
+
+
 # ----------------------------------------------------------------------------------------- graph bodies
 # Module-level pure functions: dynamo caches one graph per input-shape signature.
 
@@ -143,7 +152,7 @@ def und_body(x, cos, sin, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: i
 def gen_body(x, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int, eps: float,
              tp: int, q_chunk: int, nki: bool = False):
     w = C.PathW(ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd)
-    ar = None if tp == 1 else (_ar_native if GEN_AR_BF16 else _ar)
+    ar = None if tp == 1 else gen_ar(x.shape[0], nki)
     if nki:
         return gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar)
     return C.gen_layer(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar=ar, q_chunk=q_chunk)

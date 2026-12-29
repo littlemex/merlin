@@ -145,3 +145,39 @@ def test_gen_plan_groups_only_small_opt_in_calls():
         assert E.gen_plan(nb, 2, True, False, 12) == (False, 1)  # layer count not a multiple of the group
     for nb in (1024, 9472):
         assert E.gen_plan(nb, 36, True) == (True, 1)
+
+
+@pytest.mark.parametrize("nki,nb,flag,want", [
+    (True, 8, False, "bf16"), (True, 4, False, "fp32"), (False, 8, False, "fp32"), (False, 4, True, "bf16")])
+def test_gen_body_all_reduce_dtype(monkeypatch, nki, nb, flag, want):
+    """Both all-reduces are BF16 only for kernel calls above GEN_SMALL tokens, or everywhere with COSMOS3_GEN_AR_BF16."""
+    used = []
+    monkeypatch.setattr(E, "GEN_SMALL", 4)
+    monkeypatch.setattr(E, "GEN_AR_BF16", flag)
+    monkeypatch.setattr(E, "_ar", lambda t: used.append("fp32") or t)
+    monkeypatch.setattr(E, "_ar_native", lambda t: used.append("bf16") or t)
+    monkeypatch.setattr(E, "_GEN_ATTN", lambda q, k, v, bias: torch.zeros_like(q))
+    cfg, _, gen = _setup(6)
+    nkv = cfg.num_key_value_heads
+    ku, vu = torch.randn(4, nkv, cfg.head_dim), torch.randn(4, nkv, cfg.head_dim)
+    mask = torch.zeros(4 + nb, 1) if nki else torch.ones(4 + nb, dtype=torch.bool)
+    E.gen_body(torch.randn(nb, cfg.hidden_size), *_rope(cfg, nb), ku, vu, mask, *gen, hd=cfg.head_dim,
+               eps=cfg.rms_norm_eps, tp=2, q_chunk=None, nki=nki)
+    assert used == [want, want]
+
+
+@pytest.mark.parametrize("small,want", [(4, "fp32"), (3, "bf16")])
+def test_grouped_layers_take_the_all_reduce_of_their_padded_length(monkeypatch, small, want):
+    """A grouped launch hands its layers the padded length unchanged: every all-reduce of a small kernel call is FP32."""
+    used = []
+    monkeypatch.setattr(E, "GEN_SMALL", small)
+    monkeypatch.setattr(E, "GEN_AR_BF16", False)
+    monkeypatch.setattr(E, "_ar", lambda t: used.append("fp32") or t)
+    monkeypatch.setattr(E, "_ar_native", lambda t: used.append("bf16") or t)
+    monkeypatch.setattr(E, "_GEN_ATTN", lambda q, k, v, bias: torch.zeros_like(q))
+    cfg, _, gen = _setup(6)
+    nb, nkv = 4, cfg.num_key_value_heads
+    layer = (torch.randn(4, nkv, cfg.head_dim), torch.randn(4, nkv, cfg.head_dim), *gen)
+    E.gen_group_body(torch.randn(nb, cfg.hidden_size), *_rope(cfg, nb), torch.zeros(4 + nb, 1), *layer * 3,
+                     hd=cfg.head_dim, eps=cfg.rms_norm_eps, tp=2, q_chunk=None, nki=True)
+    assert used == [want] * 6
