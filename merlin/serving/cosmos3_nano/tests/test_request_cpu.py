@@ -20,8 +20,10 @@ from merlin.serving.cosmos3_nano.tests.test_vae_cpu import _vae  # noqa: E402
 def test_pipeline_decode_goes_through_the_engine(monkeypatch):
     vae = _vae(True).to(torch.bfloat16)
     z = torch.randn(1, 4, 3, 4, 6).bfloat16()
+    want = V.WanDecoder(copy.deepcopy(vae)).decode(z)
     with torch.no_grad():
-        want = vae.decode(z).sample
+        ref = vae.decode(z).sample.float()
+    assert (want.float() - ref).norm() < 2e-2 * ref.norm()  # BF16: the decoder's norm rounds differently from diffusers'
     built = []
     monkeypatch.setattr(V, "build_decoder", lambda m, r, w: built.append((m, r, w)) or V.WanDecoder(copy.deepcopy(vae)))
     e = E.TPEngine.__new__(E.TPEngine)
