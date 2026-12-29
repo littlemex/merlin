@@ -42,3 +42,6 @@ Found during the Cosmos3-Nano bring-up on `trn2.3xlarge` (TP=4 over 4 LNC=2 logi
 
 8. **Splitting 93-frame gen calls by tokens over the ranks** (one K/V all-gather instead of two all-reduces per layer):
    37.8 ms per layer against 26.8 ms split by heads / FFN features. About 12 ms of the difference is not explained.
+   Splitting the tokens everywhere *but* in the attention kernel does pay (`gen_split_body`, 93-frame calls), with the MLP in its
+   own kernel (`neuron/mlp_nki.py`). Compiler matmuls alone took back most of the gain: o_proj + norm + MLP on 2368 tokens with
+   four weight shards ran in 8.0 ms, against about 6.8 ms for 9472 tokens with one shard.
