@@ -210,7 +210,8 @@ def split_self_test(comp, dev, rank: int, tp: int, n: int, widths, ln2, wm, eps:
             y = y.cpu()
             msg += [f"all-to-all of {w} columns: block from rank {r} is wrong, {y[r, 0, :4].tolist()} for {want[0, :4].tolist()}"
                     for r in range(tp) for want in [sent(r, w)[rank]] if not torch.equal(y[r], want)]
-    x = (3 * torch.randn(n, ln2.shape[0], generator=torch.Generator().manual_seed(rank))).to(BF16)
+    # the norm undoes the scale of x; a small one keeps the bf16 rounding of the residual sum below the MLP's own output
+    x = (torch.randn(n, ln2.shape[0], generator=torch.Generator().manual_seed(rank)) / 64).to(BF16)
     y = comp(split_mlp)(x.to(dev), ln2, wm)
     err = 0.0
     if y.device.type != "meta":
@@ -218,7 +219,7 @@ def split_self_test(comp, dev, rank: int, tp: int, n: int, widths, ln2, wm, eps:
         w = C.PathW(*[None] * 8, *[t.float() for t in unpack_mlp(wm.cpu())])
         d = C.mlp(C.rmsnorm(xs, ln2.cpu().float(), eps), w)
         err = float((y - xs - d).norm() / d.norm())
-        if not err < 2e-2:  # of the MLP's own output, which is small beside x here; NaN fails too
+        if not err < 2e-2:  # of the MLP's own output; NaN fails too
             msg.append(f"MLP kernel: relative error {err:.3e} (limit 2e-2), {y[0, :4].tolist()} for {(xs + d)[0, :4].tolist()}")
     if msg:
         msg = f"token-split self-test failed on rank {rank} at {n} tokens: " + "; ".join(msg)
