@@ -132,3 +132,29 @@ def test_head_check_stops_on_a_mismatch():
     e._checked.clear()
     with pytest.raises(RuntimeError):
         e._check("proj_out", good * 1.1, e._out_host, h)
+
+
+@pytest.mark.parametrize("small,launches", [(E.GEN_SMALL, 1), (0, 3)])
+def test_patch_calls_take_the_grouped_launch_when_small(monkeypatch, small, launches):
+    """With the flag on, a call from patches runs its layers through ``gen_plan``: one launch per group when small, one
+    per layer otherwise, with the heads on the device either way."""
+    cfg, new, dn = _model(True)
+    _, old, _ = _model(False)
+    e, n = dn.engine, []
+
+    def counted(f):
+        return lambda *a: (n.append(1), f(*a))[1]
+
+    kw = dict(hd=cfg.head_dim, eps=cfg.rms_norm_eps, tp=1, q_chunk=None)
+    e.gen_grp_gs = {False: counted(partial(E.gen_group_body, **kw))}
+    # Above GEN_SMALL the plan asks for the kernel; core.attend stands in for it here, on the same mask.
+    e.gen_gs = {True: counted(lambda x, c, s, k, v, m, *w: E.gen_body(x, c, s, k, v, m[:, 0] == 0, *w, **kw))}
+    e.gen_small = (False, e.L)
+    pytest.importorskip("nki")  # the kernel's mask constant
+    monkeypatch.setattr(E, "_GEN_ATTN", object())
+    monkeypatch.setattr(E, "GEN_SMALL", small)
+    args = _inputs(cfg, sound=0, action=0)
+    out = new(**args).sample[0]
+    assert len(n) == launches and len(dn.gens[0][0]) == 5
+    monkeypatch.setattr(E, "_GEN_ATTN", None)
+    assert _rel(out, old(**args).sample[0]) < 3e-3
