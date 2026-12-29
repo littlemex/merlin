@@ -79,6 +79,7 @@ class WanDecoder:
         out = g(x, *[c for c in state if torch.is_tensor(c)])
         if meta is None:
             meta = self.graphs[key][0] = self._last_pattern
+        assert meta is not None and len(out) - 1 == sum(m == "t" for m in meta), (key, meta, len(out))
         it = iter(out[1:])
         return out[0], [next(it) if m == "t" else m for m in meta]
 
