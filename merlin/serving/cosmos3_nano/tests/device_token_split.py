@@ -198,8 +198,7 @@ def _main(rank, world, a):
             return recv((norm(x, ln1) @ w).reshape(n, 4, -1).permute(1, 0, 2), cos, sin, uk, uv, qn, kn)
 
         def mlp_part(x, ln2, wm):
-            y = mlp_k(x.t().contiguous(), ln2, wm)
-            return (y[0] + y[1]).t().contiguous()
+            return E.split_mlp(x, ln2, wm, x)
 
         def o_part(oT, x, wo):
             return x + back(oT).permute(1, 0, 2).reshape(n, -1) @ wo

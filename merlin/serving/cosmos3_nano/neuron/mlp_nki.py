@@ -1,19 +1,21 @@
-"""Post-norm, gated MLP and residual of a gen layer for a rank that holds a quarter of the tokens and all weights, as one NKI
+"""Post-norm and gated MLP of a gen layer for a rank that holds a quarter of the tokens and all weights, as one NKI
 kernel (long gen calls).
 
 ``mlp(xT, ln2, wm)`` -> yT [2, H, n] bf16; with x = xT^T and h = rmsnorm(x) * ln2,
 
-    (yT[0] + yT[1])^T = x + (silu(h @ wg) * (h @ wu)) @ wd
+    (yT[0] + yT[1])^T = (silu(h @ wg) * (h @ wu)) @ wd
 
 xT [H, n] bf16, ln2 [H] bf16, wm [F, 3 H] bf16 = ``pack_mlp(wg, wu, wd)``. H is a multiple of 128, F of 512.
 
-Two programs, each half of the FFN features, so each gives a partial sum; program 0's includes x. The tokens go in passes of
+Two programs, each half of the FFN features, so each gives a partial sum. The tokens go in passes of
 512, the widest moving side of a matmul (TensorE takes about as long for fewer). A pass keeps its tokens in SBUF: h in bf16 and
 the sum in fp32. The weights stream past, 128 features at a time and once per pass, as the stationary side of all three
 matmuls, so gate, up and down need no transpose. The down matmuls of one group of features run while ScalarE and VectorE
 form silu(gate) * up of the next.
 
-Everything is fp32 except h, silu(gate) * up, the weights and the outputs (bf16).
+Everything is fp32 except h, silu(gate) * up, the weights and the weights and the outputs (bf16). The caller adds the two halves
+to the residual stream in fp32 and rounds once: adding x to one half here rounded x once more per layer, and that alone took a
+93-frame call's error against FP32 from 1.37e-2 to 1.65e-2.
 
 ``accumulate`` is set on every matmul, and helpers and constants are nested in the entry function, for the reasons given in
 gen_attn_nki.py.
@@ -45,13 +47,13 @@ def mlp(xT, ln2, wm):
     P, TW, GR, EPS_ = 128, 512, 2, 1e-6  # GR: feature blocks per PSUM accumulation of the down product
     f32, bf16 = nl.float32, nl.bfloat16
 
-    def _norm(acc, n):
-        """h = acc * rsqrt(mean(acc^2) + eps) * ln2, rounded once."""
+    def _norm(x, n):
+        """h = x * rsqrt(mean(x^2) + eps) * ln2, rounded once."""
         sq = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=sq, data1=acc[:, 0, :], data2=acc[:, 0, :], op=nl.multiply)
+        nisa.tensor_tensor(dst=sq, data1=x[:, 0, :], data2=x[:, 0, :], op=nl.multiply)
         for h in range(1, nh):
             t = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=t, data1=acc[:, h, :], data2=acc[:, h, :], op=nl.multiply)
+            nisa.tensor_tensor(dst=t, data1=x[:, h, :], data2=x[:, h, :], op=nl.multiply)
             nisa.tensor_tensor(dst=sq, data1=sq, data2=t, op=nl.add)
         s = nl.ndarray((P, n), dtype=f32, buffer=nl.psum)
         nisa.nc_matmul(dst=s, stationary=ones, moving=sq, accumulate=False)
@@ -59,7 +61,7 @@ def mlp(xT, ln2, wm):
         nisa.activation(dst=r, op=nl.rsqrt, data=s, scale=1.0 / H, bias=EPS_)
         hT = nl.ndarray((P, nh, n), dtype=bf16, buffer=nl.sbuf)
         for h in range(nh):
-            nisa.scalar_tensor_tensor(dst=hT[:, h, :], data=acc[:, h, :], op0=nl.multiply, operand0=ln[:, h:h + 1],
+            nisa.scalar_tensor_tensor(dst=hT[:, h, :], data=x[:, h, :], op0=nl.multiply, operand0=ln[:, h:h + 1],
                                       op1=nl.multiply, operand1=r)
         return hT
 
@@ -94,12 +96,9 @@ def mlp(xT, ln2, wm):
     def _pass(half, t0, n):
         x = nl.ndarray((P, nh, n), dtype=bf16, buffer=nl.sbuf)
         nisa.dma_copy(dst=x, src=xT.ap(pattern=[[N, P], [P * N, nh], [1, n]], offset=t0))
+        hT = _norm(x, n)
         acc = nl.ndarray((P, nh, n), dtype=f32, buffer=nl.sbuf)
-        for h in range(nh):
-            nisa.tensor_copy(dst=acc[:, h, :], src=x[:, h, :])
-        hT = _norm(acc, n)
-        if half:
-            nisa.memset(dst=acc, value=0.0)
+        nisa.memset(dst=acc, value=0.0)
         prev = None
         for f0 in range(half * nf // 2, (half + 1) * nf // 2, GR):
             w = _load_down(f0)

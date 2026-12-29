@@ -2,7 +2,7 @@
 
     COSMOS3_GEN_ATTN_NKI=1 COSMOS3_GEN_AR_BF16=1 python -m merlin.serving.cosmos3_nano.tests.device_gen_split MODEL CALLS.pt PORT [EVAL_DIR]
 
-Per call of CALLS.pt (bench/capture.py's format): whole-call times of both layouts in turns, their distance, whether every rank
+Per call of CALLS.pt (bench/capture.py's format; CALLS_fp32.pt holds the FP32 outputs): error against FP32, whole-call times of both layouts in turns, their distance, whether every rank
 holds the same bits, and the forced rerun with the exact kernel."""
 
 import hashlib
@@ -28,21 +28,31 @@ def _main(rank, world, a):
     eng = E.TPEngine(a[0], rank, world, log=say if rank == 0 else (lambda *x: None))
     calls, gen = [], eng.gen
     eng.gen = lambda *x: (calls.append(x), gen(*x))[1]
+    split_w = eng.split_w
+    assert split_w
     if rank == 0:
         from ..model.reference import Cosmos3Omni
         from ..model.weights import Source, load_heads
 
+        heads = load_heads(Source(a[0]), eng.cfg, with_lm_head=False)
+        fx = torch.load(a[1], weights_only=False)["calls"]
+        gold = torch.load(a[1].replace(".pt", "_fp32.pt"), weights_only=False)
+    for split in (False, True):  # the real calls through the driver, against the FP32 CPU reference
+        eng.split_w = split_w if split else []
+        calls.clear()
+        if rank != 0:
+            follow(eng)
+            continue
         drv = Driver(eng, world)
         try:
-            m = Cosmos3Omni(eng.cfg, load_heads(Source(a[0]), eng.cfg, with_lm_head=False), DeviceBackbone(drv), cache_und=True)
-            for kw, _ in torch.load(a[1], weights_only=False)["calls"]:
-                m(**kw)
+            m = Cosmos3Omni(eng.cfg, heads, DeviceBackbone(drv), cache_und=True)
+            for i, (kw, _) in enumerate(fx):
+                out = m(**kw)
+                out = (out[0][0] if isinstance(out, tuple) else out.sample[0]).float()
+                say(f"CALL {i} {'split' if split else 'unsplit'}: error against FP32 {float((out - gold[i]).norm() / gold[i].norm()):.5f}")
         finally:
             drv.stop()
-    else:
-        follow(eng)
-    split_w, failed = eng.split_w, eng.reruns > 0
-    assert split_w
+    failed = eng.reruns > 0
 
     def run(c, split, reps):
         eng.split_w, ts = split_w if split else [], []
