@@ -29,6 +29,7 @@ def _engine(cfg, src):
     e.und_g = partial(E.und_body, **kw)
     e.gen_gs = {False: partial(E.gen_body, **kw, q_chunk=None)}
     e.gen_small = (False, 1)
+    e.in_g = E.in_body
     e.out_g = partial(E.out_body, eps=cfg.rms_norm_eps)
     e._load_heads(src)
     e.pred, e.und_kv, e.gen_geom, e._pend = None, OrderedDict(), {}, deque()
@@ -73,6 +74,34 @@ def test_device_heads_equal_host_heads():
         assert _rel(a[0][0], b[0][0]) < 3e-3
         assert _rel(dn.gens[k][1], do.gens[k][1]) < 3e-3  # the hidden states of this very call
     assert len(dn.gens) == 3 and dn.engine.pred is None
+    P = cfg.latent_patch_size ** 2 * cfg.latent_channel
+    assert all(args[1].shape[1] == P + 1 for args, _ in dn.gens)  # patches, not hidden states
+    assert [args[2] is not None for args, _ in dn.gens] == [True, False, False]
+
+
+def test_input_tokens_equal_the_host_packing():
+    cfg, new, dn = _model(True)
+    _, old, do = _model(False)
+    kw = _inputs(cfg, sound=0, action=0)  # a clean first frame, noisy later ones
+    new(**kw), old(**kw)
+    (_, rows, _, _, t_emb), (_, hidden, _, _) = dn.gens[0][0], do.gens[0][0]
+    x = torch.cat([rows[:, :-1], torch.ones(len(rows), 1, dtype=C.BF16), rows[:, -1:]], 1)
+    x = E.TPEngine._pad(x, len(rows) + 3)
+    out = E.in_body(x, t_emb, *dn.engine.in_dev)
+    assert _rel(out[:-3], hidden) < 1e-3 and not out[-3:].any()
+
+
+def test_tables_follow_the_position_ids_across_both_paths():
+    cfg, new, dn = _model(True)
+    _, old, do = _model(False)
+    kw = _inputs(cfg, sound=0, action=0)
+    ids = kw["position_ids"].clone()
+    ids[0, kw["und_len"]:] += 5
+    moved = dict(kw, position_ids=ids)
+    for s, dev in ((kw, True), (moved, False), (kw, True), (kw, False), (kw, True), (moved, True), (moved, True)):
+        new.backbone.device_heads = dev
+        assert _rel(new(**s).sample[0], old(**s).sample[0]) < 3e-3
+    assert [args[2] is not None for args, _ in dn.gens] == [True, True, True, True, True, True, False]
 
 
 def test_sound_and_action_calls_keep_the_host_heads():
@@ -85,11 +114,20 @@ def test_sound_and_action_calls_keep_the_host_heads():
     assert all(len(args) == 4 for args, _ in dn.gens)
 
 
+def test_mixed_timesteps_keep_the_host_heads():
+    cfg, new, dn = _model(True)
+    _, old, _ = _model(False)
+    kw = _inputs(cfg, T=3, sound=0, action=0)
+    kw["vision_timesteps"][-1] = 12.0
+    assert torch.equal(new(**kw).sample[0], old(**kw).sample[0])
+    assert len(dn.gens[0][0]) == 4
+
+
 def test_head_check_stops_on_a_mismatch():
     cfg = Cosmos3Config.tiny()
     e = _engine(cfg, Source(_rand_sd(cfg, 3)))
     h = torch.randn(8, cfg.hidden_size).to(C.BF16)
-    good = e.out_g(h, *e.heads_dev)
+    good = e.out_g(h, *e.out_dev)
     e._check("proj_out", good, e._out_host, h)
     e._checked.clear()
     with pytest.raises(RuntimeError):

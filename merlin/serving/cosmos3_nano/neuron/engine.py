@@ -8,6 +8,7 @@ for both the und and the gen pathway: ~7 GiB BF16) and the same compiled graphs:
   gen_grp (x, cos, sin, kmask, *(und_k, und_v, PathW) per layer) -> x        GEN_GROUP gen layers, small calls (opt-in)
   dec_g   (x [1, H], cos, sin, pos, k_cache, v_cache, PathW)-> x            und layer, one token, KV cache in place
   head_g  (h [1, H], norm, lm_head shard)                   -> logits [V]   vocab-split head + all-gather
+  in_g    (rows [Nb, 192 + 2], t_emb, proj_in w, b)         -> x [Nb, H]    gen input tokens from patches (opt-in)
   out_g   (h [Nb, H], norm, proj_out w, b)                  -> [Nb, 192]    gen final norm + proj_out (opt-in)
 
 One graph per (kind, shape bucket) is compiled once and called for every layer with that layer's weights.
@@ -193,6 +194,15 @@ def head_body(h, row, norm_w, lm_w, *, eps: float, tp: int):
     return g.t()
 
 
+def in_body(p, t_emb, w, b):
+    """Gen input tokens [Nb, H] of vision rows p [Nb, C + 2] = (patch, 1 for a real row, 1 for a noisy token):
+    proj_in, plus the call's one timestep embedding on the noisy tokens; padded rows stay 0. The FP32 product is rounded
+    before the bias and the sum before the embedding: the host's BF16 order."""
+    c = w.shape[0]
+    x = (p[:, :c].to(torch.float32) @ w.to(torch.float32)).to(b.dtype) + b
+    return x * p[:, c:c + 1] + p[:, c + 1:] * t_emb
+
+
 def out_body(h, norm_w, w, b, *, eps: float):
     """Final gen norm + proj_out of h [Nb, H] -> BF16 [Nb, C]. The product is summed in FP32 and rounded once before the
     bias, as the host's BF16 matmul does."""
@@ -247,10 +257,10 @@ class TPEngine:
         self.kvw_g = comp(kv_write_body)
         self.head_g = comp(partial(head_body, eps=cfg.rms_norm_eps, tp=tp))
         self.out_g = comp(partial(out_body, eps=cfg.rms_norm_eps))
-        self.heads_host = None  # (norm, proj_out w, b): the vision heads on the host, for the check of the head graphs
+        self.in_g = comp(in_body)
         if GEN_ATTN_NKI:
             self._load_heads(src)
-        self.pred: torch.Tensor | None = None  # [Nb, C] prediction rows of the last gen(head=True), on the device
+        self.pred: torch.Tensor | None = None  # [Nb, C] prediction rows of the last gen from patches, on the device
         self.und_kv: OrderedDict[str, tuple] = OrderedDict()  # handle -> (per-layer [(k, v)], U, Ub)
         self.gen_geom: dict[str, tuple] = {}  # handle -> (N, cos, sin, key mask) on the device
         self.ar = None  # AR decode state
@@ -268,9 +278,14 @@ class TPEngine:
 
     # -------------------------------------------------------------------------------- vision heads (opt-in)
     def _load_heads(self, src: Source) -> None:
-        self.heads_host = tuple(t.to(BF16).contiguous() for t in (
-            src.get("norm_moe_gen.weight"), src.get("proj_out.weight").t(), src.get("proj_out.bias")))
-        self.heads_dev = tuple(t.to(self.dev) for t in self.heads_host)
+        """proj_in (w, b) and (final gen norm, proj_out w, b), on the host for ``_check`` and on the device."""
+        def get(*names):
+            return tuple(src.get(n).to(BF16) for n in names)
+
+        (iw, ib), (norm, ow, ob) = get("proj_in.weight", "proj_in.bias"), get(
+            "norm_moe_gen.weight", "proj_out.weight", "proj_out.bias")
+        self.in_host, self.out_host = (iw.t().contiguous(), ib), (norm, ow.t().contiguous(), ob)
+        self.in_dev, self.out_dev = (tuple(t.to(self.dev) for t in ws) for ws in (self.in_host, self.out_host))
         self._checked: set = set()
 
     def _check(self, name: str, out: torch.Tensor, host, *args) -> None:
@@ -287,8 +302,13 @@ class TPEngine:
                   flush=True)
             raise RuntimeError(f"{name} graph differs from the host math: {err} > {HEAD_TOL}")
 
+    def _in_host(self, p: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
+        w, b = self.in_host
+        c = w.shape[0]
+        return (p[:, :c] @ w + b) * p[:, c:c + 1] + p[:, c + 1:] * t_emb
+
     def _out_host(self, h: torch.Tensor) -> torch.Tensor:
-        norm, w, b = self.heads_host
+        norm, w, b = self.out_host
         return C.rmsnorm(h, norm, self.cfg.rms_norm_eps) @ w + b
 
     # -------------------------------------------------------------------------------- diffusion backbone
@@ -316,10 +336,11 @@ class TPEngine:
         return xd
 
     def gen(self, handle: str, x: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None,
-            head: bool = False) -> torch.Tensor:
+            t_emb: torch.Tensor | None = None) -> torch.Tensor:
         """Gen tower over the gen tokens (host tensors) against the und K/V of ``handle``. -> h [N, H] (host,
         before the final norm). ``cos`` / ``sin`` None: reuse the tables of this handle's previous call.
-        ``head``: also run the final norm and proj_out on the device; the rows [Nb, C] are left in ``self.pred``."""
+        With ``t_emb`` [H], ``x`` is the vision rows [N, C + 1] = (patch, 1 for a noisy token) instead of hidden states:
+        proj_in, the final norm and proj_out also run on the device, and the prediction rows are left in ``self.pred``."""
         kv, U, Ub = self.und_kv[handle]
         self.und_kv.move_to_end(handle)
         N = x.shape[0]
@@ -337,7 +358,14 @@ class TPEngine:
                                      kmask.to(self.dev))
         n0, cd, sd, md = self.gen_geom[handle]
         assert n0 == N, (n0, N)
-        xd = self._pad(x.to(BF16), Nb).to(self.dev)
+        if t_emb is None:
+            xd = self._pad(x.to(BF16), Nb).to(self.dev)
+        else:
+            c = x.shape[1] - 1
+            p = self._pad(torch.cat([x[:, :c], torch.ones(N, 1, dtype=BF16), x[:, c:]], 1), Nb).to(self.dev)
+            td = t_emb.to(self.dev)
+            xd = self._throttle(self.in_g(p, td, *self.in_dev))
+            self._check("proj_in", xd, self._in_host, p, td)
         if G > 1:
             for g in range(0, self.L, G):
                 flat = [t for i in range(g, g + G) for t in (*kv[i], *self.gen_w[i])]
@@ -346,8 +374,8 @@ class TPEngine:
             gen_g = self.gen_gs[nki]
             for w, (k, v) in zip(self.gen_w, kv):
                 xd = self._throttle(gen_g(xd, cd, sd, k, v, md, *w))
-        if head:
-            self.pred = self._throttle(self.out_g(xd, *self.heads_dev))
+        if t_emb is not None:
+            self.pred = self._throttle(self.out_g(xd, *self.out_dev))
             self._check("proj_out", self.pred, self._out_host, xd)
             return xd.cpu()[:N]
         return xd.cpu()[:N]

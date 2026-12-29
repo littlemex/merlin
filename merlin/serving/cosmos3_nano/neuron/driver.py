@@ -67,8 +67,9 @@ class DeviceBackbone:
     def __init__(self, driver: Driver):
         self.d = driver
         self.n = 0
-        self.device_heads = GEN_ATTN_NKI  # the final norm and proj_out of vision-only calls run in the engine
-        self.rope: OrderedDict[str, tuple] = OrderedDict()  # handle -> (cos, sin) the engine already holds
+        self.device_heads = GEN_ATTN_NKI  # calls from patches (``gen_patches``) are allowed
+        self.rope: OrderedDict[str, tuple] = OrderedDict()  # handle -> what the tables the engine holds were
+        # made of: (cos, sin) themselves, or (position ids,) for gen_patches
 
     def und(self, x, cos, sin, past=None):
         assert past is None
@@ -77,23 +78,33 @@ class DeviceBackbone:
         self.d.call("und", handle, x, cos, sin)
         return None, handle
 
-    def gen_pred(self, x, cos, sin, kv) -> torch.Tensor:
-        """``gen``, then the final norm and proj_out on the device. -> [N, C] vision prediction rows (host, BF16)."""
-        self.gen(x, cos, sin, kv, head=True)
+    def gen_patches(self, x, t_emb, ids, rope, kv) -> torch.Tensor:
+        """A gen call from vision rows x [N, C + 1] = (patch, 1 for a noisy token) and the one timestep embedding
+        [H]. ``rope(ids)`` makes the mRoPE tables, only when the handle's position ids changed. -> [N, C] prediction
+        rows (host, BF16)."""
+        held = self.rope.get(kv)
+        same = held is not None and len(held) == 1 and torch.equal(held[0], ids)
+        cos, sin = (None, None) if same else rope(ids)
+        self._gen(kv, held if same else (ids,), x, cos, sin, t_emb)
         pred, self.d.engine.pred = self.d.engine.pred, None
         return pred.cpu()[:x.shape[0]]
 
-    def gen(self, x, cos, sin, kv, key_mask=None, head=False):
+    def gen(self, x, cos, sin, kv, key_mask=None):
         assert key_mask is None
-        opt = (True,) if head else ()
         # The mRoPE tables of a request are the same in every denoising step: send them once per prompt handle.
         held = self.rope.get(kv)
-        if held is not None and torch.equal(held[0], cos) and torch.equal(held[1], sin):
+        if held is not None and len(held) == 2 and torch.equal(held[0], cos) and torch.equal(held[1], sin):
+            return self._gen(kv, held, x, None, None)
+        return self._gen(kv, (cos, sin), x, cos, sin)
+
+    def _gen(self, kv, key: tuple, x, cos, sin, *opt):
+        """The engine's gen; ``cos`` None: it holds the tables of ``key``."""
+        if cos is None:
             self.rope.move_to_end(kv)  # same LRU order as the engine's und K/V
             return self.d.call("gen", kv, x, None, None, *opt)
         self.rope.pop(kv, None)
         out = self.d.call("gen", kv, x, cos, sin, *opt)
-        self.rope[kv] = (cos.clone(), sin.clone())  # only once the engine holds them
+        self.rope[kv] = tuple(t.clone() for t in key)  # only once the engine holds them
         while len(self.rope) > KV_SLOTS:
             self.rope.popitem(last=False)
         return out
