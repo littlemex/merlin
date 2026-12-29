@@ -13,9 +13,9 @@ the sum in fp32. The weights stream past, 128 features at a time and once per pa
 matmuls, so gate, up and down need no transpose. The down matmuls of one group of features run while ScalarE and VectorE
 form silu(gate) * up of the next.
 
-Everything is fp32 except h, silu(gate) * up, the weights and the weights and the outputs (bf16). The caller adds the two halves
-to the residual stream in fp32 and rounds once: adding x to one half here rounded x once more per layer, and that alone took a
-93-frame call's error against FP32 from 1.37e-2 to 1.65e-2.
+Everything is fp32 except h, silu(gate) * up, the weights and the outputs (bf16). The caller adds the two halves
+to the residual stream in fp32 and rounds once per layer (engine.split_finish). A first version included x in one half and rounded
+the stream three times per layer: error of a 93-frame call against FP32 1.65e-2, against 1.10e-2 now and 1.38e-2 for the unsplit layer.
 
 ``accumulate`` is set on every matmul, and helpers and constants are nested in the entry function, for the reasons given in
 gen_attn_nki.py.
