@@ -80,9 +80,11 @@ class Cosmos3Omni:
 
     def time_embed(self, t: torch.Tensor) -> torch.Tensor:
         h = self.heads
+        # One timestep per noisy token, almost always the same value: embed each distinct value once.
+        t, inv = torch.unique(t, return_inverse=True)
         e = C.timestep_embedding(t * self.cfg.timestep_scale, self.cfg.time_proj_dim)
         e = torch.nn.functional.silu(e @ h.time1_w + h.time1_b) @ h.time2_w + h.time2_b
-        return e.to(self.dtype)
+        return e.to(self.dtype)[inv]
 
     def logits(self, h_und: torch.Tensor) -> torch.Tensor:
         return C.rmsnorm(h_und, self.heads.norm_und, self.cfg.rms_norm_eps) @ self.heads.lm_head
