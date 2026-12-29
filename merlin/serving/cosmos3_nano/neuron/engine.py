@@ -15,8 +15,8 @@ for both the und and the gen pathway: ~7 GiB BF16) and the same compiled graphs:
 
 One graph per (kind, shape bucket) is compiled once and called for every layer with that layer's weights.
 The only collectives are the FP32 all-reduces after the row-parallel o_proj / down_proj (2 per layer; BF16
-in long gen calls with COSMOS3_GEN_AR_BF16=1) and
-the head's all-gather. Rank 0 drives: it broadcasts each command over the gloo world group and every rank runs
+in long gen calls with COSMOS3_GEN_AR_BF16=1), the head's all-gather, and in token-split long calls (GEN_SPLIT) two
+all-to-alls per layer instead of the reduces and one all-gather at the end. Rank 0 drives: it broadcasts each command over the gloo world group and every rank runs
 the same graph sequence, so the in-graph collectives line up.
 
 Diffusion: the und K/V of a prompt are kept on the device under a key (``und`` returns a handle) and every
