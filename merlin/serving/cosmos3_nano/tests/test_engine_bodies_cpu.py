@@ -116,3 +116,32 @@ def test_dec_group_body_equals_sequential_layers():
     out = E.dec_group_body(x, cos, sin, pos, *flat, **kw)
     assert torch.equal(out, ref)
     assert all(torch.equal(a[0], b[0]) for a, b in zip(caches, caches2))
+
+
+def test_gen_group_body_equals_sequential_layers():
+    cfg = Cosmos3Config.tiny()
+    src = Source(_rand_sd(cfg, 5))
+    kw = dict(hd=cfg.head_dim, eps=cfg.rms_norm_eps, tp=1, q_chunk=None)
+    ws = [load_path(src, cfg, i, GEN, F32) for i in range(3)]
+    Ub, Nb, nkv = 4, 8, cfg.num_key_value_heads
+    kv = [(torch.randn(Ub, nkv, cfg.head_dim), torch.randn(Ub, nkv, cfg.head_dim)) for _ in ws]
+    x = torch.randn(Nb, cfg.hidden_size)
+    cos, sin = _rope(cfg, Nb, Ub)
+    m = torch.ones(Ub + Nb, dtype=torch.bool)
+    m[3] = m[-2:] = False
+    ref = x
+    for w, (k, v) in zip(ws, kv):
+        ref = E.gen_body(ref, cos, sin, k, v, m, *w, **kw)
+    out = E.gen_group_body(x, cos, sin, m, *[t for w, c in zip(ws, kv) for t in (*c, *w)], **kw)
+    assert torch.equal(out, ref)
+
+
+def test_gen_plan_groups_only_small_opt_in_calls():
+    for nb in (128, 512, 1024, 9472):
+        assert E.gen_plan(nb, 36, False) == (False, 1)  # no flag: today's path at every size
+    for nb in (128, 512):
+        assert E.gen_plan(nb, 36, True) == (E.GEN_SMALL_NKI, E.GEN_GROUP)
+        assert E.gen_plan(nb, 36, True, True, 6) == (True, 6)
+        assert E.gen_plan(nb, 2, True, False, 12) == (False, 1)  # layer count not a multiple of the group
+    for nb in (1024, 9472):
+        assert E.gen_plan(nb, 36, True) == (True, 1)

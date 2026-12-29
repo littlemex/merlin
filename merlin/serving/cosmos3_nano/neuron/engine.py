@@ -5,8 +5,11 @@ for both the und and the gen pathway: ~7 GiB BF16) and the same compiled graphs:
 
   und_g   (x [Ub, H], cos, sin, PathW)                      -> x, k, v      causal und layer (prefill)
   gen_g   (x [Nb, H], cos, sin, und_k, und_v, kmask, PathW) -> x            gen layer over [und ; gen] keys
+  gen_grp (x, cos, sin, kmask, *(und_k, und_v, PathW) per layer) -> x        GEN_GROUP gen layers, small calls (opt-in)
   dec_g   (x [1, H], cos, sin, pos, k_cache, v_cache, PathW)-> x            und layer, one token, KV cache in place
   head_g  (h [1, H], norm, lm_head shard)                   -> logits [V]   vocab-split head + all-gather
+  in_g    (rows [Nb, 192 + 2], t_emb, proj_in w, b)         -> x [Nb, H]    gen input tokens from patches (opt-in)
+  out_g   (h [Nb, H], norm, proj_out w, b)                  -> [Nb, 192]    gen final norm + proj_out (opt-in)
 
 One graph per (kind, shape bucket) is compiled once and called for every layer with that layer's weights.
 The only collectives are the FP32 all-reduces after the row-parallel o_proj / down_proj (2 per layer) and
@@ -19,6 +22,7 @@ denoising step's gen pass reads them, so the und tower runs once per prompt inst
 
 from __future__ import annotations
 
+import os
 from collections import OrderedDict, deque
 
 import torch
@@ -41,6 +45,13 @@ CTX_BUCKETS = (512, 1024, 2048, 4096)  # Reasoner KV cache lengths
 KV_SLOTS = 4  # und K/V sets kept for diffusion (cond + uncond of 2 prompts)
 # decode layers per compiled graph (C=1 decode p50: 1 -> 15.8 ms/token, 6 -> 12.5, 12 -> 11.5, 36 -> 11.7)
 DEC_GROUP = 12
+# With COSMOS3_GEN_ATTN_NKI=1, gen calls of at most GEN_SMALL padded tokens run GEN_GROUP layers per compiled graph, with
+# the attention kernel if GEN_SMALL_NKI, else with core.attend. Longer calls keep one launch per layer and the kernel.
+# Medians on the device, ms per call at 256p / 480p (cond): core.attend 1 layer per launch 32.4 / 52.6, 12 layers
+# 28.4 / 53.5; kernel 1 layer 36.5 / 48.4, 12 layers 28.4 / 46.4.
+GEN_SMALL = 512
+GEN_GROUP = 12
+GEN_SMALL_NKI = True
 # NRT queues at most ~63 executions per core: wait on the output of the launch LAG back (never the newest), which
 # bounds the queue without draining it (method from glm5_flash's engine). 12 overflowed in ar_prefill.
 LAG = 4
@@ -61,6 +72,48 @@ def bucket(n: int, buckets, align: int = 0, max_len: int = 0) -> int:
     raise ValueError(f"length {n} exceeds the largest bucket {max(buckets[-1], max_len)}")
 
 
+# Gen attention as one NKI kernel (gen_attn_nki.py) instead of core.attend's materialized FP32 scores. Opt-in.
+GEN_ATTN_NKI = os.environ.get("COSMOS3_GEN_ATTN_NKI", "0") == "1"
+
+
+def _make_gen_attn():
+    """Built at import time: defining an nki.jit kernel while dynamo traces fails."""
+    import nki
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from . import gen_attn_nki
+
+    return wrap_nki(nki.jit(gen_attn_nki.gen_attn))[2]
+
+
+_GEN_ATTN = _make_gen_attn() if GEN_ATTN_NKI else None
+
+
+def gen_attn_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int = 1024, Ub: int = 128) -> float:
+    """One launch of the attention kernel on fixed inputs against FP32 ``C.attend`` on the host. Row maxima reach
+    several hundred, as on real activations; the last keys are padding whose values must not leak. Raises on a
+    mismatch."""
+    from .gen_attn_nki import MASKED
+
+    g = torch.Generator().manual_seed(0)
+    M = Ub + N
+    q = torch.randn(N, nq, hd, generator=g).to(BF16)
+    q[: N // 2] *= 90
+    k, v = (torch.randn(M, nkv, hd, generator=g).to(BF16) for _ in range(2))
+    keep = torch.arange(M) < M - 100
+    k[~keep], v[~keep] = 7.0, 100.0
+    bias = torch.where(keep, 0.0, MASKED).to(torch.float32)[:, None]
+    args = (q.reshape(N, nq * hd).t().contiguous(), k.reshape(M, nkv * hd).t().contiguous(), v.reshape(M, nkv * hd),
+            bias)
+    o = comp(lambda *a: _GEN_ATTN(*a))(*[t.to(dev) for t in args]).cpu().t().float()
+    ref = C.attend(q.float(), k.float(), v.float(), keep[None]).reshape(N, nq * hd)
+    err = float((o - ref).norm() / ref.norm())
+    if not err < 5e-3:  # NaN fails too
+        raise RuntimeError(f"NKI gen attention self-test failed: relative error {err:.3e} against FP32 (limit 5e-3); "
+                           f"kernel {o[0, :4].tolist()}, reference {ref[0, :4].tolist()}")
+    return err
+
+
 def _ar(t):
     import torch.distributed._functional_collectives as fc
 
@@ -77,9 +130,39 @@ def und_body(x, cos, sin, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: i
 
 
 def gen_body(x, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int, eps: float,
-             tp: int, q_chunk: int):
+             tp: int, q_chunk: int, nki: bool = False):
     w = C.PathW(ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd)
-    return C.gen_layer(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar=_ar if tp > 1 else None, q_chunk=q_chunk)
+    ar = _ar if tp > 1 else None
+    if nki:
+        return gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar)
+    return C.gen_layer(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar=ar, q_chunk=q_chunk)
+
+
+def gen_group_body(x, cos, sin, kmask, *flat, hd: int, eps: float, tp: int, q_chunk: int, nki: bool = False):
+    """Consecutive gen layers in one graph (one launch). ``flat``: per layer (und_k, und_v, 11 PathW tensors). Each
+    layer consumes its all-reduce outputs before the next collective (TRN2_PITFALLS #1)."""
+    for i in range(0, len(flat), 13):
+        x = gen_body(x, cos, sin, flat[i], flat[i + 1], kmask, *flat[i + 2:i + 13], hd=hd, eps=eps, tp=tp,
+                     q_chunk=q_chunk, nki=nki)
+    return x
+
+
+def gen_plan(nb: int, layers: int, nki: bool, small_nki: bool = GEN_SMALL_NKI, group: int = GEN_GROUP):
+    """(attention kernel?, layers per launch) of a gen call padded to ``nb`` tokens. ``nki``: the opt-in flag."""
+    if not nki or nb > GEN_SMALL:
+        return nki, 1
+    return small_nki, group if layers % group == 0 else 1
+
+
+def gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar):
+    """``C.gen_layer`` with the attention kernel. kmask here is its FP32 per-key bias [M, 1] (``TPEngine.gen``)."""
+    q, k, v = C.project_qkv(x, w, cos, sin, hd, eps)
+    n, nq, _ = q.shape
+    kk, vv = torch.cat([und_k, k], 0), torch.cat([und_v, v], 0)
+    m, nkv, _ = kk.shape
+    o = _GEN_ATTN(q.reshape(n, nq * hd).t().contiguous(), kk.reshape(m, nkv * hd).t().contiguous(),
+                  vv.reshape(m, nkv * hd).contiguous(), kmask)
+    return C.finish_layer(x, o.t(), w, eps, ar)
 
 
 def dec_body(x, cos, sin, pos, k_cache, v_cache, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int,
@@ -125,6 +208,28 @@ def head_body(h, row, norm_w, lm_w, *, eps: float, tp: int):
     return g.t()
 
 
+def in_body(p, t_emb, w, b):
+    """Gen input tokens [Nb, H] of vision rows p [Nb, C + 2] = (patch, 1 for a real row, 1 for a noisy token):
+    proj_in, plus the call's one timestep embedding on the noisy tokens; padded rows stay 0. The FP32 product is rounded
+    before the bias and the sum before the embedding: the host's BF16 order."""
+    c = w.shape[0]
+    x = (p[:, :c].to(torch.float32) @ w.to(torch.float32)).to(b.dtype) + b
+    return x * p[:, c:c + 1] + p[:, c + 1:] * t_emb
+
+
+def out_body(h, norm_w, w, b, *, eps: float):
+    """Final gen norm + proj_out of h [Nb, H] -> BF16 [Nb, C]. The product is summed in FP32 and rounded once before the
+    bias, as the host's BF16 matmul does."""
+    y = C.rmsnorm(h, norm_w, eps).to(torch.float32) @ w.to(torch.float32)
+    return y.to(b.dtype) + b
+
+
+# Largest relative L2 distance of a head graph from the host math on the first call of each padded length. The BF16 host
+# math is itself 2.3e-3 (proj_in) and 3.4e-3 (norm + proj_out) from the unrounded result, so two correct roundings can
+# differ by about 5e-3; the device measured 2.6e-3 and 2.9e-3 to 3.8e-3.
+HEAD_TOL = 1e-2
+
+
 class TPEngine:
     """One rank's sharded weights, caches and compiled graphs. All ranks call the same methods in order."""
 
@@ -158,12 +263,25 @@ class TPEngine:
         torch._dynamo.config.accumulated_recompile_limit = 1 << 20
         comp = partial(torch.compile, backend=register(), fullgraph=True, dynamic=False)
         kw = dict(hd=cfg.head_dim, eps=cfg.rms_norm_eps, tp=tp)
+        if _GEN_ATTN is not None:
+            t = time.time()
+            err = gen_attn_self_test(comp, self.dev, cfg.num_attention_heads // tp, cfg.num_key_value_heads // tp,
+                                     cfg.head_dim)
+            log(f"rank {rank}: NKI gen attention self-test: relative error {err:.2e} in {time.time() - t:.0f}s")
         self.und_g = comp(partial(und_body, **kw))
-        self.gen_g = comp(partial(gen_body, **kw, q_chunk=Q_CHUNK))
+        # one compiled function per attention path (False: core.attend, True: the kernel)
+        self.gen_gs = {n: comp(partial(gen_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
+        self.gen_grp_gs = {n: comp(partial(gen_group_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
+        self.gen_small = (GEN_SMALL_NKI, GEN_GROUP)
         self.dec_g = comp(partial(dec_body, **kw))
         self.dec_grp_g = comp(partial(dec_group_body, **kw))
         self.kvw_g = comp(kv_write_body)
         self.head_g = comp(partial(head_body, eps=cfg.rms_norm_eps, tp=tp))
+        self.out_g = comp(partial(out_body, eps=cfg.rms_norm_eps))
+        self.in_g = comp(in_body)
+        if GEN_ATTN_NKI:
+            self._load_heads(src)
+        self.pred: torch.Tensor | None = None  # [Nb, C] prediction rows of the last gen from patches, on the device
         self.und_kv: OrderedDict[str, tuple] = OrderedDict()  # handle -> (per-layer [(k, v)], U, Ub)
         self.gen_geom: dict[str, tuple] = {}  # handle -> (N, cos, sin, key mask) on the device
         self.ar = None  # AR decode state
@@ -178,6 +296,41 @@ class TPEngine:
 
     def _to_dev(self, w: C.PathW) -> C.PathW:
         return C.PathW(*[t.to(self.dev) for t in w])
+
+    # -------------------------------------------------------------------------------- vision heads (opt-in)
+    def _load_heads(self, src: Source) -> None:
+        """proj_in (w, b) and (final gen norm, proj_out w, b), on the host for ``_check`` and on the device."""
+        def get(*names):
+            return tuple(src.get(n).to(BF16) for n in names)
+
+        (iw, ib), (norm, ow, ob) = get("proj_in.weight", "proj_in.bias"), get(
+            "norm_moe_gen.weight", "proj_out.weight", "proj_out.bias")
+        self.in_host, self.out_host = (iw.t().contiguous(), ib), (norm, ow.t().contiguous(), ob)
+        self.in_dev, self.out_dev = (tuple(t.to(self.dev) for t in ws) for ws in (self.in_host, self.out_host))
+        self._checked: set = set()
+
+    def _check(self, name: str, out: torch.Tensor, host, *args) -> None:
+        """Compare a head graph's output with the host math ``host(*args)``, once per graph and padded length: the first
+        call of a length compiles its graphs and is never a timed one. A mismatch ends this rank, and with it the run."""
+        if (name, out.shape[0]) in self._checked:
+            return
+        self._checked.add((name, out.shape[0]))
+        got, want = out.cpu().float(), host(*[a.cpu() for a in args]).float()
+        err = float((got - want).norm() / want.norm())
+        self.log(f"rank {self.rank}: {name} graph at {out.shape[0]} tokens: relative L2 distance from the host {err:.2e}")
+        if not err <= HEAD_TOL:
+            print(f"{name} graph mismatch at {out.shape[0]} tokens: relative L2 {err}\n device {got[0, :8]}\n host {want[0, :8]}",
+                  flush=True)
+            raise RuntimeError(f"{name} graph differs from the host math: {err} > {HEAD_TOL}")
+
+    def _in_host(self, p: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
+        w, b = self.in_host
+        c = w.shape[0]
+        return (p[:, :c] @ w + b) * p[:, c:c + 1] + p[:, c + 1:] * t_emb
+
+    def _out_host(self, h: torch.Tensor) -> torch.Tensor:
+        norm, w, b = self.out_host
+        return C.rmsnorm(h, norm, self.cfg.rms_norm_eps) @ w + b
 
     # -------------------------------------------------------------------------------- diffusion backbone
     @staticmethod
@@ -203,24 +356,50 @@ class TPEngine:
             self.gen_geom.pop(self.und_kv.popitem(last=False)[0], None)
         return xd
 
-    def gen(self, handle: str, x: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None) -> torch.Tensor:
+    def gen(self, handle: str, x: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None,
+            t_emb: torch.Tensor | None = None) -> torch.Tensor:
         """Gen tower over the gen tokens (host tensors) against the und K/V of ``handle``. -> h [N, H] (host,
-        before the final norm). ``cos`` / ``sin`` None: reuse the tables of this handle's previous call."""
+        before the final norm). ``cos`` / ``sin`` None: reuse the tables of this handle's previous call.
+        With ``t_emb`` [H], ``x`` is the vision rows [N, C + 1] = (patch, 1 for a noisy token) instead of hidden states:
+        proj_in, the final norm and proj_out also run on the device, and the prediction rows are left in ``self.pred``.
+        h is then a device tensor, on every rank: only rank 0 reads anything back, and only the prediction rows."""
         kv, U, Ub = self.und_kv[handle]
         self.und_kv.move_to_end(handle)
         N = x.shape[0]
         Nb = bucket(N, GEN_BUCKETS, GEN_ALIGN, GEN_MAX)
+        nki, G = gen_plan(Nb, self.L, _GEN_ATTN is not None, *self.gen_small)
         if cos is not None:
             kmask = torch.zeros(Ub + Nb, dtype=torch.bool)
             kmask[:U] = True
             kmask[Ub:Ub + N] = True
+            if nki:
+                from .gen_attn_nki import MASKED
+
+                kmask = torch.where(kmask, 0.0, MASKED).to(torch.float32)[:, None]
             self.gen_geom[handle] = (N, self._pad(cos, Nb, 1.0).to(self.dev), self._pad(sin, Nb).to(self.dev),
                                      kmask.to(self.dev))
         n0, cd, sd, md = self.gen_geom[handle]
         assert n0 == N, (n0, N)
-        xd = self._pad(x.to(BF16), Nb).to(self.dev)
-        for w, (k, v) in zip(self.gen_w, kv):
-            xd = self._throttle(self.gen_g(xd, cd, sd, k, v, md, *w))
+        if t_emb is None:
+            xd = self._pad(x.to(BF16), Nb).to(self.dev)
+        else:
+            c = x.shape[1] - 1
+            p = self._pad(torch.cat([x[:, :c], torch.ones(N, 1, dtype=BF16), x[:, c:]], 1), Nb).to(self.dev)
+            td = t_emb.to(self.dev)
+            xd = self._throttle(self.in_g(p, td, *self.in_dev))
+            self._check("proj_in", xd, self._in_host, p, td)
+        if G > 1:
+            for g in range(0, self.L, G):
+                flat = [t for i in range(g, g + G) for t in (*kv[i], *self.gen_w[i])]
+                xd = self._throttle(self.gen_grp_gs[nki](xd, cd, sd, md, *flat))
+        else:
+            gen_g = self.gen_gs[nki]
+            for w, (k, v) in zip(self.gen_w, kv):
+                xd = self._throttle(gen_g(xd, cd, sd, k, v, md, *w))
+        if t_emb is not None:
+            self.pred = self._throttle(self.out_g(xd, *self.out_dev))
+            self._check("proj_out", self.pred, self._out_host, xd)
+            return xd[:N]
         return xd.cpu()[:N]
 
     # -------------------------------------------------------------------------------- AR (Reasoner) path

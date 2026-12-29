@@ -29,3 +29,16 @@ Found during the Cosmos3-Nano bring-up on `trn2.3xlarge` (TP=4 over 4 LNC=2 logi
 6. **Environment:** `neuronx-cc` is spawned by name, so the venv's `bin/` must be on `PATH` (otherwise
    `posix_spawn` fails). `import torch._dynamo` inside a function makes `torch` a local name there
    (`UnboundLocalError`); import it at module top.
+
+7. **NKI gen attention (`neuron/gen_attn_nki.py`):**
+   - A fixed `exp` offset instead of the row maximum: on captured calls the row maxima of `q.k / sqrt(128)` reach 787
+     (256p), 1072 (480p image) and 1227 (93 frames), so `exp` overflows. Random inputs do not show it.
+   - `accumulate` must be set on every matmul of the kernel, transposes included (`nc_matmul(is_transpose=True)`, not
+     `nc_transpose`): `neuronx-cc 2.28` stops with `NCC_ILMM003` on a mix. Leaving all of them unset compiles alone but
+     not inside the layer graph.
+   - Edits in module-level helpers of a kernel can silently run the old kernel: `libtorch-neuronx-lite` keys its compile
+     cache on `inspect.getsource` of the entry function only. The helpers are nested in `gen_attn` for that reason.
+   - Subtracting the maximum and summing the rows on VectorE: it was busy 93% of the kernel's time and bounded it.
+
+8. **Splitting 93-frame gen calls by tokens over the ranks** (one K/V all-gather instead of two all-reduces per layer):
+   37.8 ms per layer against 26.8 ms split by heads / FFN features. About 12 ms of the difference is not explained.
