@@ -12,10 +12,11 @@
 
 Two passes over the keys per block of up to 512 queries. Pass 1 finds every query's largest score: S^T = K Q^T has the
 keys on the partitions, so it keeps an elementwise maximum over the key tiles and reduces that one [128, 512] tile over
-the partitions through a transpose. Pass 2 recomputes S^T, takes E = exp(S - max) in BF16 and accumulates V^T E and the
-row sums. The maximum is needed: on real activations the row maxima of this model reach 1072 (T2I 480p), far outside
+the partitions through a transpose. Pass 2 recomputes S^T, adds ones^T @ (-max / 128) to it in PSUM, takes
+E = exp(S - max) in BF16 and accumulates V^T E and the row sums ones^T E. The maximum is needed: on real activations the row maxima of this model reach 1072 (T2I 480p), far outside
 what a fixed exp offset covers. The key mask is a per-partition bias, so padding costs nothing. PE work per 128 keys x
-512 queries: three matmuls.
+512 queries: five matmuls. The last two (the subtraction and the row sums) replace vector engine passes, which bounded
+the kernel; the subtraction gives the gain, the row sums time the same as split over the vector and GpSimd engines.
 
 Every matmul sets ``accumulate`` explicitly, transposes included (hence ``_transpose`` instead of nisa.nc_transpose, which
 cannot): neuronx-cc 2.28 refuses a program that mixes set and unset flags (NCC_ILMM003), and the layer graph around the
