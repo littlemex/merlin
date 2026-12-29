@@ -141,7 +141,7 @@ def _main(rank, world, a):
                     t = now()
                     out = m(**s)
                     whole[n].append(1e3 * (now() - t))
-                    outs[n].append(out.sample[0].clone())
+                    outs[n].append((out[0][0] if isinstance(out, tuple) else out.sample[0]).clone())
         finally:
             D._send = send
             drv.stop()
