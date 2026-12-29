@@ -95,6 +95,7 @@ def test_cache_key_covers_helpers_and_constants():
                                        ([float("inf"), 1.0], True), ([float("nan"), 1.0], True)])
 def test_gen_reruns_the_whole_call_from_the_kept_input(monkeypatch, den, rerun):
     """Fake layers: the sampled one adds 1 and reports ``den``, the exact one adds 10."""
+    pytest.importorskip("nki")  # gen takes the mask constant from the kernel's module
     monkeypatch.setattr(E, "_GEN_ATTN", object())
     monkeypatch.setattr(E, "GEN_SAMPLED_MIN", 2048)
     e = object.__new__(E.TPEngine)
@@ -114,3 +115,15 @@ def test_flag_is_combined_before_the_branch(monkeypatch):
     monkeypatch.setattr(E.dist, "all_reduce", lambda t, op: (seen.append(int(t)), t.fill_(1)))
     e = SimpleNamespace(tp=4, L=2, rank=1, den_seen=0.0)
     assert E.TPEngine._sampled_failed(e, torch.ones(2)) and seen == [0]
+
+
+def test_first_call_of_a_shape_launches_the_exact_layer_once(monkeypatch):
+    """The fallback's graph must be compiled before an overflow needs it, once per shape, after the self-test."""
+    seen = []
+    monkeypatch.setattr(E, "gen_attn_sampled_self_test", lambda *a: (seen.append("test"), 0.0)[1])
+    cfg = SimpleNamespace(num_attention_heads=32, num_key_value_heads=8, head_dim=128)
+    e = SimpleNamespace(cfg=cfg, tp=4, rank=0, dev=None, _comp=None, _sampled_ok=set(), log=print)
+    exact = lambda: (seen.append("exact"), torch.zeros(4))[1]  # noqa: E731
+    for shape in ((9472, 128), (9472, 128), (9472, 256)):
+        E.TPEngine._sampled_self_test(e, *shape, exact)
+    assert seen == ["test", "exact"] * 2

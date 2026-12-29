@@ -26,6 +26,7 @@ denoising step's gen pass reads them, so the und tower runs once per prompt inst
 from __future__ import annotations
 
 import os
+import time
 from collections import OrderedDict, deque
 from typing import NamedTuple
 
@@ -103,8 +104,9 @@ def _make_gen_attn():
 _GEN_ATTN, _GEN_ATTN_SAMPLED, _GEN_MLP = _make_gen_attn() if GEN_ATTN_NKI else (None, None, None)
 # With both flags, the calls that take the sampled kernel keep each token's hidden state on one rank only: norms, projections
 # and MLP run on Nb / tp tokens with the full gen weights, and two all-to-alls per layer around the attention kernel, which
-# stays split by heads, take the place of the two all-reduces. Costs 13.9 GB more weights per rank at TP=4.
-GEN_SPLIT = GEN_ATTN_NKI and GEN_AR_BF16
+# stays split by heads, take the place of the two all-reduces. Costs 13.9 GB more weights per rank at TP=4, about 21 of 24 GB
+# with all shards; COSMOS3_GEN_SPLIT=0 leaves it out where something else needs that memory (the VAE decoder, for example).
+GEN_SPLIT = GEN_ATTN_NKI and GEN_AR_BF16 and os.environ.get("COSMOS3_GEN_SPLIT", "1") == "1"
 
 
 def gen_attn_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int = 1024, Ub: int = 128) -> float:
@@ -572,15 +574,20 @@ class TPEngine:
             self.gen_geom.pop(self.und_kv.popitem(last=False)[0], None)
         return xd
 
-    def _sampled_self_test(self, Nb: int, Ub: int) -> None:
-        """Once per shape, before the first layer runs at it: that call compiles its graphs and is never a timed one."""
+    def _sampled_self_test(self, Nb: int, Ub: int, exact) -> None:
+        """Once per shape, before the first layer runs at it: that call compiles its graphs and is never a timed one.
+        Then one launch of ``exact``, the fallback's input and its first layer, so that the graphs it needs are compiled and
+        loaded now and not at the first overflow. All layers share one graph."""
         if (Nb, Ub) in self._sampled_ok:
             return
         cfg = self.cfg
         err = gen_attn_sampled_self_test(self._comp, self.dev, cfg.num_attention_heads // self.tp,
                                          cfg.num_key_value_heads // self.tp, cfg.head_dim, Nb, Ub)
+        t0 = time.perf_counter()
+        wait(exact())
         self._sampled_ok.add((Nb, Ub))
-        self.log(f"rank {self.rank}: sampled gen attention self-test at {Nb} x {Ub + Nb}: relative error {err:.2e}")
+        self.log(f"rank {self.rank}: sampled gen attention self-test at {Nb} x {Ub + Nb}: relative error {err:.2e}; "
+                 f"fallback layer ready in {time.perf_counter() - t0:.1f} s")
 
     def _split_self_test(self, Nb: int) -> None:
         if Nb in self._split_ok:
@@ -661,7 +668,8 @@ class TPEngine:
                 return xd
 
             if sampled:
-                self._sampled_self_test(Nb, Ub)
+                self._sampled_self_test(Nb, Ub, lambda: self.gen_gs[nki](
+                    embed(rows) if split else xd, cd, sd, *kv[0], md, *self.gen_w[0]))
                 if split:
                     self._split_self_test(Nb)
                 x0, den = xd, self.den0

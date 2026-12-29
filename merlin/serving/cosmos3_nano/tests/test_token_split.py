@@ -7,6 +7,7 @@ import os
 import pytest
 
 torch = pytest.importorskip("torch")
+pytest.importorskip("nki")  # mlp_nki.py needs it, for its packing helpers too
 
 from merlin.serving.cosmos3_nano.model import core as C  # noqa: E402
 from merlin.serving.cosmos3_nano.neuron import engine as E  # noqa: E402
