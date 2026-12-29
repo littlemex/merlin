@@ -187,7 +187,8 @@ host, and the latent fixtures never reach the video screen. A served deployment 
 - [x] M2 (backbone): TP=4 bring-up on one chip; Reasoner text AR (greedy + logit parity); Generator T2I / T2V /
       T2V+sound transformer calls at 256p and 480p, and an end-to-end T2I run through the stock pipeline.
 - [ ] Reasoner image / video inputs: `Qwen3VLVisionModel` encoder (+ deepstack) is not ported yet.
-- [ ] Wan2.2 VAE and the audio tokenizer run on the host CPU (diffusers); not yet on Neuron.
+- [ ] The audio tokenizer and the VAE encode run on the host CPU (diffusers). The Wan2.2 VAE decode runs there too unless
+  `COSMOS3_VAE_NEURON=1` puts it on the chip (`neuron/vae.py`).
 - [ ] Long 720p video: the pipeline default (720p x 189 frames) is ~44k gen tokens per call, above the 16k
       bucket ceiling; needs an NKI flash-attention gen kernel (attention dominates there).
 - [ ] M3: FP8 weights, NKI kernels (gen attention, decode attention), CFG=2 x TP=2 vs TP=4.

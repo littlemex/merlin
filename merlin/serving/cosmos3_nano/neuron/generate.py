@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import sys
 import time
@@ -39,6 +40,10 @@ def _main(rank, world, args):
         heads = load_heads(Source(args.model), eng.cfg, with_lm_head=False)
         omni = Cosmos3Omni(eng.cfg, heads, DeviceBackbone(drv), cache_und=not args.no_und_cache)
         pipe, shim = build_pipeline(args.model, omni)
+        if os.environ.get("COSMOS3_VAE_NEURON", "0") == "1":  # opt-in: the VAE decode on the chip instead of the host CPU
+            from ..engine.pipeline import decode_on_device
+
+            decode_on_device(pipe, drv)
         kw = dict(prompt=args.prompt, height=args.height, width=args.width, num_frames=args.frames,
                   num_inference_steps=args.steps, enable_sound=args.sound, enable_safety_check=False)
         if args.compare:
@@ -62,8 +67,19 @@ def _main(rank, world, args):
             log("E2E " + json.dumps({k: round(v, 5) if isinstance(v, float) else v for k, v in r.items()}))
             report.setdefault("runs", []).append(r)
         if args.out:
+            shim.calls.clear()
+            decode, times = pipe.vae.decode, []
+
+            def timed_decode(*a, **k):
+                t0 = time.perf_counter()
+                y = decode(*a, **k)
+                times.append(time.perf_counter() - t0)
+                return y
+
+            pipe.vae.decode = timed_decode
             t = time.perf_counter()
             res = pipe(generator=torch.Generator().manual_seed(args.seed), **dict(kw, output_type="pil"))
+            t_request = time.perf_counter() - t
             from diffusers.utils import export_to_video
 
             frames = res.video
@@ -71,7 +87,11 @@ def _main(rank, world, args):
                 frames[0].save(args.out)
             else:
                 export_to_video(frames, args.out, fps=24)
-            log(f"wrote {args.out} (full request incl. CPU VAE decode {time.perf_counter() - t:.1f}s)")
+            full = dict(request_s=t_request, transformer_s=sum(shim.calls), vae_decode_s=sum(times),
+                        other_host_s=t_request - sum(shim.calls) - sum(times), export_s=time.perf_counter() - t - t_request)
+            report["full_request"] = full
+            log("FULL " + json.dumps({k: round(v, 3) for k, v in full.items()}))
+            log(f"wrote {args.out} (full request incl. VAE decode {time.perf_counter() - t:.1f}s)")
         report["omni_stats"] = dict(omni.stats)
         if args.json:
             with open(args.json, "w") as f:
