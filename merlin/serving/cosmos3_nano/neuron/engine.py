@@ -196,37 +196,56 @@ def _gather(t):
     return fc.all_gather_tensor(t.contiguous(), 0, dist.group.WORLD)
 
 
-def gen_attn_own_self_test(comp, dev, nq: int, nkv: int, hd: int, n: int, tp: int, Ub: int) -> float:
-    """``gen_attn_sampled_self_test`` for the own-query kernel: n queries, all nq / nkv heads, Ub + tp * n keys."""
+def gen_attn_own_self_test(comp, dev, nq: int, nkv: int, hd: int, n: int, tp: int, Ub: int, eps: float) -> float:
+    """``gen_attn_sampled_self_test`` for the own-query kernel: n raw queries (it does their QK norm and RoPE), all nq / nkv heads,
+    Ub + tp * n keys, against FP32 ``core`` math on the host."""
     from .gen_attn_nki import MASKED
 
+    if eps != 1e-6:
+        raise ValueError(f"gen_attn_own_nki.py has rms_norm_eps 1e-6 built in, the config says {eps}")
     g = torch.Generator().manual_seed(0)
     M, real = Ub + tp * n, n - 100
-    q = torch.randn(n, nq, hd, generator=g).to(BF16)
-    q[: n // 2] *= 30
+    q = torch.randn(n, nq, hd, generator=g) * torch.logspace(1, -1, n)[:, None, None]  # the kernel divides the norms out
     k, v = (torch.randn(M, nkv, hd, generator=g).to(BF16) for _ in range(2))
     keep = torch.arange(M) < M - 100
     k[~keep], v[~keep] = 7.0, 100.0
-    peak = k[Ub + 5].repeat_interleave(nq // nkv, 0)  # not in the sample
-    q[3], q[n - 1] = 12 * peak, 40 * peak
+    f = (torch.arange(n) + 7)[:, None] * C.rope_inv_freq(hd, 1e4)
+    cos, sin = (t.repeat(1, 2).to(BF16) for t in (f.cos(), f.sin()))
+    # |q| after the QK norm: about 26 sqrt(hd), so a query along a key scores about 300 and a random one at most about 130
+    qn = (26 * (0.5 + (torch.arange(hd) * 7 % hd) / hd)).to(BF16)
+
+    def peaked(i, share):  # raw query i that ends up along generated key 5, which is not in the sample (share 1), or partly
+        y = C.apply_rope(k[Ub + 5:Ub + 6].float(), cos[i:i + 1].float(), -sin[i:i + 1].float())[0] / qn.float()
+        y, e = (t / t.norm(dim=-1, keepdim=True) for t in (y.repeat_interleave(nq // nkv, 0), q[i]))
+        return share * y + (1 - share**2) ** 0.5 * e
+
+    q[3], q[n - 1] = peaked(3, 0.6), peaked(n - 1, 1.0)
+    turn = lambda t: t.reshape(t.shape[0], -1).t().contiguous().to(BF16).to(dev)  # noqa: E731
     mask = lambda m: torch.where(m, 0.0, MASKED).to(torch.float32)[:, None].to(dev)  # noqa: E731
-    rest = (k.reshape(M, nkv * hd).t().contiguous().to(dev), v.reshape(M, nkv * hd).to(dev), mask(keep), mask(torch.arange(n) < real))
+    rest = (turn(k), v.reshape(M, nkv * hd).to(dev), mask(keep), mask(torch.arange(n) < real), turn(cos), turn(sin), qn.to(dev))
     fn = comp(lambda *a: _GEN_ATTN_OWN(*a))
-    run = lambda: fn(q.reshape(n, nq * hd).t().contiguous().to(dev), *rest)  # noqa: E731
-    o, den = run()
+    o, den = fn(turn(q), *rest)
     if den.device.type == "meta":
         return 0.0
     o, den = o.cpu().t().float()[:real], den.cpu()
-    ref = C.attend(q[:real].float(), k.float(), v.float(), keep[None], q_chunk=512).reshape(real, nq * hd)
+
+    def host(dt):  # QK norm and RoPE in ``dt``, the attention in FP32
+        y = C.apply_rope(C.rmsnorm(q[:real].to(BF16).to(dt), qn.to(dt), eps), cos[:real].to(dt), sin[:real].to(dt)).float()
+        return C.attend(y, k.float(), v.float(), keep[None], q_chunk=512).reshape(real, nq * hd)
+
+    ref = host(torch.float32)
+    rel = lambda y, i=slice(None): float((y[i] - ref[i]).norm() / ref[i].norm())  # noqa: E731
+    core = rel(host(BF16))  # what core's own BF16 rounding costs on these inputs
     tail = slice((n - 1) // 512 * 512, real)  # the short last block
-    err, spike, last = (float((o[i] - ref[i]).norm() / ref[i].norm()) for i in (slice(None), 3, tail))
-    q[n // 2] = 40 * peak
-    trip = run()[1].cpu()
-    if not (err < 5e-3 and spike < 2e-2 and last < 1e-2 and bool((den <= DEN_LIMIT).all())) or bool((trip <= DEN_LIMIT).all()):
-        msg = (f"own-query gen attention self-test failed at {n} x {M}: relative error {err:.3e} (limit 5e-3), of the peaked row "
-               f"{spike:.3e} (limit 2e-2), of the last block {last:.3e} (limit 1e-2), largest row sum {float(den.max()):.3e} (limit "
-               f"{DEN_LIMIT:.0e}), with an overflowing row {float(trip.max()):.3e} (must be above it); kernel {o[0, :4].tolist()}, "
-               f"reference {ref[0, :4].tolist()}")
+    err, spike, last = rel(o), rel(o, 3), rel(o, tail)
+    q[n // 2] = peaked(n // 2, 1.0)
+    trip = fn(turn(q), *rest)[1].cpu()
+    top = 1.1 * core + 2e-3
+    if not (err < top and spike < 5e-2 and last < 2 * top and bool((den <= DEN_LIMIT).all())) or bool((trip <= DEN_LIMIT).all()):
+        msg = (f"own-query gen attention self-test failed at {n} x {M}: relative error {err:.3e} (limit 1.1 x core's {core:.3e} + 2e-3), of "
+               f"the peaked row {spike:.3e} (limit 5e-2), of the last block {last:.3e} (limit twice the first), largest row sum "
+               f"{float(den.max()):.3e} (limit {DEN_LIMIT:.0e}), with an overflowing row {float(trip.max()):.3e} (must be above it); "
+               f"kernel {o[0, :4].tolist()}, reference {ref[0, :4].tolist()}")
         print(msg, flush=True)
         raise RuntimeError(msg)
     return err
@@ -351,15 +370,16 @@ def split_finish(x, o, w: SplitW):
     return split_mlp(x + o, w.ln2, w.wm, x, o)
 
 
-def gen_split_body(x, den, cos, sin, und_k, und_v, kmask, qmask, *w, hd: int, eps: float, tp: int):
-    """``gen_sampled_body`` on this rank's tokens x [Nb / tp, H], with their cos, sin [Nb / tp, hd] and qmask [Nb / tp, 1] (kmask's rows).
+def gen_split_body(x, den, cos, sin, und_k, und_v, kmask, qmask, cosT, sinT, *w, hd: int, eps: float, tp: int):
+    """``gen_sampled_body`` on this rank's tokens x [Nb / tp, H], with their cos, sin [Nb / tp, hd] (and transposed) and
+    qmask [Nb / tp, 1] (kmask's rows).
     und_k, und_v [Ub, nkv hd]: all KV heads (``und_all_body``)."""
     w = SplitW(*w)
     kvw = und_k.shape[1]
     q, k, v = split_project(x, w, kvw, eps)
     kv = _gather(torch.cat([norm_rope(k, w.kn, cos, sin, eps), v], 1))
-    oT, d = _GEN_ATTN_OWN(norm_rope(q, w.qn, cos, sin, eps).t().contiguous(), torch.cat([und_k, kv[:, :kvw]], 0).t().contiguous(),
-                          torch.cat([und_v, kv[:, kvw:]], 0).contiguous(), kmask, qmask)
+    oT, d = _GEN_ATTN_OWN(q.t().contiguous(), torch.cat([und_k, kv[:, :kvw]], 0).t().contiguous(),
+                          torch.cat([und_v, kv[:, kvw:]], 0).contiguous(), kmask, qmask, cosT, sinT, w.qn)
     return split_finish(x, oT.t(), w), torch.cat([den[1:], d.amax().reshape(1)])
 
 
@@ -547,7 +567,7 @@ class TPEngine:
         self.pred: torch.Tensor | None = None  # [Nb, C] prediction rows of the last gen from patches, on the device
         self.und_kv: OrderedDict[str, tuple] = OrderedDict()  # handle -> (per-layer [(k, v)], U, Ub)
         self.gen_geom: dict[str, tuple] = {}  # handle -> (N, cos, sin, key mask) on the device
-        # handle -> (cos, sin, query mask of the own tokens, und K/V of all heads per layer), for the token-split layers
+        # handle -> ((cos, sin), (query mask, cos^T, sin^T), all of the own tokens, und K/V of all heads per layer), for the token-split layers
         self.split_geom: dict[str, tuple] = {}
         self.ar = None  # AR decode state
         self.row0 = torch.zeros(1, dtype=torch.int64).to(self.dev)
@@ -639,7 +659,7 @@ class TPEngine:
             return
         w, cfg, n = self.split_w[0], self.cfg, Nb // self.tp
         a = gen_attn_own_self_test(self._comp, self.dev, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, n,
-                                   self.tp, Ub)
+                                   self.tp, Ub, cfg.rms_norm_eps)
         m = split_self_test(self._comp, self.dev, self.rank, self.tp, n, 2 * cfg.num_key_value_heads * cfg.head_dim, w.ln2,
                             w.wm, cfg.rms_norm_eps)
         self._split_ok.add((Nb, Ub))
@@ -651,7 +671,8 @@ class TPEngine:
         kv, _, Ub = self.und_kv[handle]
         n = cos.shape[0] // self.tp
         own = slice(self.rank * n, (self.rank + 1) * n)
-        rows = [t[own].contiguous().to(self.dev) for t in (cos, sin, kmask[Ub:])]
+        put = lambda t: t.contiguous().to(self.dev)  # noqa: E731
+        rows = (put(cos[own]), put(sin[own])), (put(kmask[Ub:][own]), put(cos[own].t()), put(sin[own].t()))
         group, flat = GEN_GROUP if self.L % GEN_GROUP == 0 else 1, []
         for i in range(0, self.L, group):
             flat += self._throttle(self.und_all_g(*[t for pair in kv[i:i + group] for t in pair]))
@@ -733,9 +754,9 @@ class TPEngine:
                 x0, den = xd, self.den0
                 if split:
                     self._split_self_test(Nb, Ub)
-                    cs, ss, qm, kv_all = self.split_geom[handle]
+                    rope, own, kv_all = self.split_geom[handle]
                     for w, (k, v) in zip(self.split_w, kv_all):
-                        xd, den = self._throttle(self.gen_split_g(xd, den, cs, ss, k, v, md, qm, *w))
+                        xd, den = self._throttle(self.gen_split_g(xd, den, *rope, k, v, md, *own, *w))
                     xd = self._throttle(self.gather_g(xd))
                 else:
                     self._sampled_self_test(Nb, Ub)

@@ -3,11 +3,11 @@
     COSMOS3_GEN_ATTN_NKI=1 COSMOS3_GEN_AR_BF16=1 python -m merlin.serving.cosmos3_nano.tests.device_gen_own MODEL CALLS.pt PORT EVAL_DIR
 
 - a2a: q / k / v and o exchanged around the head-split kernel with two all-to-alls, the input norm computed (plan 3)
-- own: the engine's (one all-gather of K and V, own queries, input norm inside the weights)
-- ownqk: own, with the QK norm and RoPE of q inside the kernel (gen_attn_ownqk_nki.py)
+- own: the engine's (one all-gather of K and V, own queries, input norm inside the weights, QK norm and RoPE of q in the kernel)
 
 Per call of CALLS.pt (bench/capture.py's format; CALLS_fp32.pt holds the FP32 outputs) and variant: error against FP32 through the
-driver; whole-call times in turns, back to back and after a pause (the device slows down under steady load); whether every rank holds
+driver; whole-call times, each call after a pause, and in rested series of 7 back to back, the layouts taking turns at going first (the
+device slows down under steady load); whether every rank holds
 the same bits; the forced rerun with the exact kernel. Then layers 0 and 30 alone, each timing after a pause."""
 
 import hashlib
@@ -17,16 +17,13 @@ import time
 
 
 def _main(rank, world, a):
-    import nki
     import torch
     import torch.distributed as dist
     import torch.distributed._functional_collectives as fc
-    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
     from ..model import core as C
     from ..model.weights import GEN, Source, load_heads, load_path
     from ..neuron import engine as E
-    from ..neuron import gen_attn_ownqk_nki
     from ..neuron.driver import DeviceBackbone, Driver, follow
 
     sys.path.insert(0, a[2])
@@ -36,7 +33,6 @@ def _main(rank, world, a):
     t0 = time.time()
     say = lambda *x: print(f"[{time.time() - t0:5.0f}s r{rank}]", *x, flush=True)  # noqa: E731
     log = say if rank == 0 else (lambda *x: None)
-    qk_kernel = wrap_nki(nki.jit(gen_attn_ownqk_nki.gen_attn))[2]
     eng = E.TPEngine(a[0], rank, world, log=log)
     cfg = eng.cfg
     hd, eps, kv1 = cfg.head_dim, cfg.rms_norm_eps, cfg.num_key_value_heads // world * cfg.head_dim
@@ -53,34 +49,20 @@ def _main(rank, world, a):
         o = a2a(oT.t().reshape(world, n, -1))
         return E.split_finish(x, o.permute(1, 0, 2).reshape(n, -1), w), torch.cat([den[1:], d.amax().reshape(1)])
 
-    def ownqk_body(x, den, cos, sin, und_k, und_v, kmask, qmask, cosT, sinT, *w):
-        w = E.SplitW(*w)
-        kvw = und_k.shape[1]
-        q, k, v = E.split_project(x, w, kvw, eps)
-        kv = E._gather(torch.cat([E.norm_rope(k, w.kn, cos, sin, eps), v], 1))
-        oT, d = qk_kernel(q.t().contiguous(), torch.cat([und_k, kv[:, :kvw]], 0).t().contiguous(),
-                          torch.cat([und_v, kv[:, kvw:]], 0).contiguous(), kmask, qmask, cosT, sinT, w.qn)
-        return E.split_finish(x, oT.t(), w), torch.cat([den[1:], d.amax().reshape(1)])
-
-    a2a_g, qk_g, own_g = eng._comp(a2a_body), eng._comp(ownqk_body), eng.gen_split_g
+    a2a_g, own_g = eng._comp(a2a_body), eng.gen_split_g
     a2a_w, src = [], Source(a[0])
     for i, w in enumerate(eng.split_w):
         ws = [load_path(src, cfg, i, GEN, E.BF16, world, r) for r in range(world)]
         a2a_w.append((eng.gen_w[i].ln1, *w._replace(wqkv=torch.cat([t for s in ws for t in (s.wq, s.wk, s.wv)], 1).to(eng.dev))))
-    now, ropeT = {"handle": None, "layer": 0}, {}
+    now = {"handle": None, "layer": 0}
 
-    def as_a2a(x, den, cs, ss, k, v, md, qm, *w):  # called as the engine calls its own graph, layer after layer
+    def as_a2a(x, den, cs, ss, k, v, md, qm, cosT, sinT, *w):  # called as the engine calls its own graph, layer after layer
         i, h = now["layer"], now["handle"]
         now["layer"] = (i + 1) % eng.L
         _, cd, sd, _ = eng.gen_geom[h]
         return a2a_g(x, den, cd, sd, *eng.und_kv[h][0][i], md, *a2a_w[i])
 
-    def as_ownqk(x, den, cs, ss, k, v, md, qm, *w):
-        if id(cs) not in ropeT:
-            ropeT[id(cs)] = (cs, *[t.cpu().t().contiguous().to(eng.dev) for t in (cs, ss)])
-        return qk_g(x, den, cs, ss, k, v, md, qm, *ropeT[id(cs)][1:], *w)
-
-    variants = {"a2a": as_a2a, "own": own_g, "ownqk": as_ownqk}
+    variants = {"a2a": as_a2a, "own": own_g}
     calls, gen = [], eng.gen
 
     def spy(*x):
@@ -130,12 +112,14 @@ def _main(rank, world, a):
         busy, idle, out = ({s: [] for s in variants} for _ in range(3))
         for s in variants:
             run(c, s, 1)
-        for _ in range(3):
-            for s in variants:
+        for turn in range(4):
+            order = list(variants) if turn % 2 == 0 else list(variants)[::-1]
+            for s in order:
                 idle[s] += run(c, s, 3, 1.0)[1]
-            for s in variants:
-                out[s], t = run(c, s, 4)
-                busy[s] += t
+            for s in order:
+                time.sleep(3)
+                out[s], t = run(c, s, 7)
+                busy[s].append(t[1:])  # as the benchmark: six timed calls after one untimed
         limit, E.DEN_LIMIT = E.DEN_LIMIT, 0.0
         rerun, _ = run(c, "own", 1)
         E.DEN_LIMIT, least, E.GEN_SAMPLED_MIN = limit, E.GEN_SAMPLED_MIN, 1 << 30
@@ -148,14 +132,14 @@ def _main(rank, world, a):
             dist.all_gather_object(sums, hashlib.sha256(out[s].view(torch.int16).numpy().tobytes()).hexdigest())
             if len(set(sums)) != 1:
                 failed.append(f"call {i} {s}: ranks differ")
-            log(f"CALL {i} {s}: after 1 s of rest {med(idle[s]):.1f} ms (min {min(idle[s]):.1f}), back to back {med(busy[s]):.1f} ms (min "
-                f"{min(busy[s]):.1f}); ranks identical {len(set(sums)) == 1}; from the exact kernel's call "
-                f"{float((out[s].float() - exact.float()).norm() / exact.float().norm()):.2e}; {[round(t) for t in idle[s]]} {[round(t) for t in busy[s]]}")
+            log(f"CALL {i} {s}: after 1 s of rest {med(idle[s]):.1f} ms (min {min(idle[s]):.1f}), six back to back {med([med(t) for t in busy[s]]):.1f} ms (median of "
+                f"the series' medians); ranks identical {len(set(sums)) == 1}; from the exact kernel's call "
+                f"{float((out[s].float() - exact.float()).norm() / exact.float().norm()):.2e}; {[round(t) for t in idle[s]]} {[[round(t) for t in u] for u in busy[s]]}")
         log(f"CALL {i}: forced rerun == exact {torch.equal(rerun, exact)}")
 
     c = calls[0]
-    cs, ss, qm, kv_all = eng.split_geom[c[0]]
-    x = torch.randn(cs.shape[0], cfg.hidden_size, generator=torch.Generator().manual_seed(rank)).to(E.BF16).to(eng.dev)
+    rope, own, kv_all = eng.split_geom[c[0]]
+    x = torch.randn(rope[0].shape[0], cfg.hidden_size, generator=torch.Generator().manual_seed(rank)).to(E.BF16).to(eng.dev)
 
     def chain(g, i, m):
         time.sleep(0.5)
@@ -163,7 +147,7 @@ def _main(rank, world, a):
         pend, t = [], time.perf_counter()
         for _ in range(m):
             now["layer"] = i
-            pend.append(g(x, eng.den0, cs, ss, *kv_all[i], eng.gen_geom[c[0]][3], qm, *eng.split_w[i])[0])
+            pend.append(g(x, eng.den0, *rope, *kv_all[i], eng.gen_geom[c[0]][3], *own, *eng.split_w[i])[0])
             if len(pend) > E.LAG:
                 E.wait(pend.pop(0))
         E.wait(pend[-1])

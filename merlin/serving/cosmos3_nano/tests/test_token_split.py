@@ -113,10 +113,10 @@ def test_own_attention_self_test(monkeypatch):
     from merlin.serving.cosmos3_nano.neuron import gen_attn_own_nki
 
     fn = wrap_nki(nki.jit(gen_attn_own_nki.gen_attn))[2]
-    run = lambda: E.gen_attn_own_self_test(lambda f: f, torch.device("cpu"), 8, 2, 128, 704, 4, 128)  # noqa: E731
+    run = lambda: E.gen_attn_own_self_test(lambda f: f, torch.device("cpu"), 8, 2, 128, 704, 4, 128, 1e-6)  # noqa: E731
     monkeypatch.setattr(E, "_GEN_ATTN_OWN", fn)
-    assert run() < 5e-3
-    for broken in (lambda *a: (fn(*a)[0] * 1.02, fn(*a)[1]), lambda *a: (fn(*a)[0], fn(*a)[1].clamp(max=1.0))):
+    assert run() < 2e-2
+    for broken in (lambda *a: (fn(*a)[0] * 1.05, fn(*a)[1]), lambda *a: (fn(*a)[0], fn(*a)[1].clamp(max=1.0))):
         monkeypatch.setattr(E, "_GEN_ATTN_OWN", broken)
         with pytest.raises(RuntimeError, match="self-test failed"):
             run()

@@ -29,12 +29,16 @@ q[: n // 2] *= 30
 keep = torch.arange(M) < M - 100
 real = torch.arange(n) < n - 100
 k[~keep], v[~keep] = 7, 100
-if sim:  # one real query of head 5 (KV head 1) and one padded query overflow
-    q[n // 2, 5] = q[n - 1, 5] = 40 * k[ub + 5, 1]
 np16 = lambda t: t.contiguous().float().numpy().astype(ml_dtypes.bfloat16)  # noqa: E731
+ang = torch.arange(n)[:, None] * C.rope_inv_freq(128, 1e4)
+cos, sin = (t.repeat(1, 2).bfloat16() for t in (ang.cos(), ang.sin()))
+qn = (20 * (0.5 + (torch.arange(128) * 7 % 128) / 128)).bfloat16()
+if sim:  # one real query of head 5 (KV head 1) and one padded query overflow
+    for i in (n // 2, n - 1):  # the raw query whose rotation is 40 x that key
+        q[i, 5] = 40 * k[ub + 5, 1] if not own else C.apply_rope(40 * k[ub + 5, 1][None, None].float(), cos[i:i + 1].float(), -sin[i:i + 1].float())[0, 0] / qn.float()
 mask = lambda m: torch.where(m, 0.0, G.MASKED).float()[:, None].numpy()  # noqa: E731
 ins = dict(qT=np16(q.permute(1, 2, 0).reshape(nq * 128, n)), kT=np16(k.permute(1, 2, 0).reshape(nkv * 128, M)),
-           v=np16(v.reshape(M, nkv * 128)), kbias=mask(keep), **(dict(qbias=mask(real)) if own else {}))
+           v=np16(v.reshape(M, nkv * 128)), kbias=mask(keep), **(dict(qbias=mask(real), cosT=np16(cos.t()), sinT=np16(sin.t()), qn=np16(qn)) if own else {}))
 art, t = tempfile.mkdtemp(), time.time()
 os.chdir(art)
 kk = CompileKernel(func=G.gen_attn, lnc=2, target="trn2", artifacts_dir=art, _enable_simulation=sim)
@@ -52,7 +56,8 @@ else:
     raw = np.ascontiguousarray(np.asarray(c.birsim_outputs[0])).tobytes()
     o = torch.from_numpy(np.frombuffer(raw, dtype=np.int16).copy()).view(torch.bfloat16).view(nq * 128, n).t().float()
     den = torch.from_numpy(np.asarray(c.birsim_outputs[1]).copy()).float()
-    ref = C.attend(q.float(), k.float(), v.float(), keep[None]).reshape(n, -1)
+    qr = C.apply_rope(C.rmsnorm(q.float(), qn.float(), 1e-6), cos.float(), sin.float()) if own else q.float()
+    ref = C.attend(qr, k.float(), v.float(), keep[None]).reshape(n, -1)
     rows = real.clone()
     rows[n // 2] = False
     print("BIRSIM", which, n, M, "relative error", float((o - ref)[rows].norm() / ref[rows].norm()), "of the last 164 real",
