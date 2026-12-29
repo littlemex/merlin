@@ -45,7 +45,10 @@ def test_four_ranks_give_the_unsplit_layer(monkeypatch):
     ang = torch.rand(N, HD // 2, generator=g).repeat(1, 2)
     cos, sin = ang.cos(), ang.sin()
     sw = E.SplitW.of([_shard(w, r) for r in range(TP)])
-    p = [E.split_qkv(t, sw, c, s, HD, NKV * HD, 1e-6) for t, c, s in zip(x.chunk(TP), cos.chunk(TP), sin.chunk(TP))]
+    p = []
+    for t, c, s in zip(x.chunk(TP), cos.chunk(TP), sin.chunk(TP)):
+        q, k, v = E.split_project(t, sw, NKV * HD, 1e-6)
+        p.append((E.norm_rope(q, sw.qn, c, s, 1e-6), E.norm_rope(k, sw.kn, c, s, 1e-6), v))
     want = C.project_qkv(x, w, cos, sin, HD, 1e-6)
     assert all(torch.allclose(torch.cat(a).reshape(b.shape), b, atol=1e-5) for a, b in zip(zip(*p), want))
 
