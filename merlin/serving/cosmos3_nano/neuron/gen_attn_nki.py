@@ -44,7 +44,6 @@ def gen_attn(qT, kT, v, kbias):
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     pid = nl.program_id(0) if nl.program_ndim() else 0
     nk = M // P
-    vec, gps = nisa.engine.vector, nisa.engine.gpsimd
     inv_sqrt = 1.0 / math.sqrt(HD)
 
     oT = nl.ndarray((nq * HD, N), dtype=bf16, buffer=nl.shared_hbm)
@@ -67,7 +66,7 @@ def gen_attn(qT, kT, v, kbias):
                 qn = min(QT, N - q0)
                 qh = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
                 nisa.dma_copy(dst=qh[:, 0:qn], src=qT[h * HD:(h + 1) * HD, q0:q0 + qn])
-                _chunk(oT, h, q0, qn, qh, kh, vh, bias, ones, eye, nk, inv_sqrt, vec, gps, f32, bf16)
+                _chunk(oT, h, q0, qn, qh, kh, vh, bias, ones, eye, nk, inv_sqrt, f32, bf16)
     return oT
 
 
@@ -107,12 +106,11 @@ def _row_max(qn, qh, kh, bias, eye, nk, f32, bf16):
     return out
 
 
-def _chunk(oT, h, q0, qn, qh, kh, vh, bias, ones, eye, nk, inv_sqrt, vec, gps, f32, bf16):
+def _chunk(oT, h, q0, qn, qh, kh, vh, bias, ones, eye, nk, inv_sqrt, f32, bf16):
     """One head, one block of up to 512 queries, all keys."""
     acc = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # o^T (unnormalised) [d, q]
     shift = _row_max(qn, qh, kh, bias, eye, nk, f32, bf16)
-    sums = [nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf) for _ in range(2)]
-    nsum = min(2, nk)
+    den = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # row sums, the same on every partition
     for j in range(nk):
         s = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)
         nisa.nc_matmul(dst=s[:, 0:qn], stationary=kh[:, j * P:(j + 1) * P], moving=qh[:, 0:qn], accumulate=False)
@@ -120,22 +118,7 @@ def _chunk(oT, h, q0, qn, qh, kh, vh, bias, ones, eye, nk, inv_sqrt, vec, gps, f
         nisa.nc_matmul(dst=s[:, 0:qn], stationary=ones, moving=shift[:, 0:qn], accumulate=True)  # s - max, in PSUM
         nisa.activation(dst=e[:, 0:qn], op=nl.exp, data=s[:, 0:qn], scale=inv_sqrt, bias=bias[:, j:j + 1])
         nisa.nc_matmul(dst=acc[:, 0:qn], stationary=vh[:, j, :], moving=e[:, 0:qn], accumulate=(j > 0))
-        w = j % 2
-        eng = gps if w else vec
-        if j < 2:
-            nisa.tensor_copy(dst=sums[w][:, 0:qn], src=e[:, 0:qn], engine=eng)
-        else:
-            nisa.tensor_tensor(dst=sums[w][:, 0:qn], data1=sums[w][:, 0:qn], data2=e[:, 0:qn], op=nl.add, engine=eng)
-    if nsum == 2:
-        nisa.tensor_tensor(dst=sums[0][:, 0:qn], data1=sums[0][:, 0:qn], data2=sums[1][:, 0:qn], op=nl.add)
-    # Sum over the 128 partitions and broadcast it back: a ones matmul on a bf16 hi / lo split of the fp32 sums.
-    hi = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
-    lo = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=hi[:, 0:qn], src=sums[0][:, 0:qn])
-    nisa.tensor_tensor(dst=lo[:, 0:qn], data1=sums[0][:, 0:qn], data2=hi[:, 0:qn], op=nl.subtract)
-    den = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)
-    nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones, moving=hi[:, 0:qn], accumulate=False)
-    nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones, moving=lo[:, 0:qn], accumulate=True)
+        nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones, moving=e[:, 0:qn], accumulate=(j > 0))
     rc = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
     nisa.reciprocal(dst=rc[:, 0:qn], data=den[:, 0:qn])
     out = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
