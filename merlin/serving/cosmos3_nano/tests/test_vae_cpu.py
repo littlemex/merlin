@@ -33,3 +33,13 @@ def test_staged_decode_equals_diffusers(residual, frames):
     assert got.shape == want.shape and torch.equal(got, want)
     assert torch.equal(d.decode(z), want)  # no state is left behind
     assert max(sum(k[0] == i for k in d.graphs) for i in range(len(d.stages))) <= 3
+
+
+def test_two_sizes_in_one_process():
+    vae = _vae(True)
+    d = WanDecoder(copy.deepcopy(vae), compile_fn=lambda f: torch.compile(f, backend="eager", fullgraph=True, dynamic=False))
+    for h, w in ((4, 6), (6, 4), (4, 6)):
+        z = torch.randn(1, 4, 3, h, w)
+        with torch.no_grad():
+            want = vae.decode(z, return_dict=False)[0]
+        assert torch.equal(d.decode(z), want)
