@@ -52,7 +52,7 @@ class WanDecoder:
 
             dc.cache_size_limit, dc.recompile_limit, dc.accumulated_recompile_limit = 1024, 1024, 1 << 20
         self.stages = [self._head_in(dec)] + [self._up(b) for b in dec.up_blocks] + [self._head_out(dec)]
-        self.graphs: dict = {}  # (stage, cache pattern, first) -> compiled function
+        self.graphs: dict = {}  # (stage, cache pattern, first, input shape) -> [cache pattern after it, compiled function]
 
     # ------------------------------------------------------------------ stages: f(x, caches, idx, first) on diffusers modules
     def _head_in(self, dec):
@@ -72,10 +72,11 @@ class WanDecoder:
     def _run(self, i: int, x, state: list, first: bool):
         """Stage ``i`` on x with its cache list ``state`` (None / REP / tensor entries, grown on frame 0)."""
         pattern = tuple("t" if torch.is_tensor(c) else c for c in state)
-        key = (i, pattern, first)
+        key = (i, pattern, first, tuple(x.shape))
         if key not in self.graphs:
             self.graphs[key] = [None, self.compile_fn(self._pure(i, pattern, first))]
         meta, g = self.graphs[key]
+        self._last_pattern = None  # set when the first call traces g
         out = g(x, *[c for c in state if torch.is_tensor(c)])
         if meta is None:
             meta = self.graphs[key][0] = self._last_pattern
