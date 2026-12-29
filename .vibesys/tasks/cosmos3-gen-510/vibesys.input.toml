@@ -1,0 +1,25 @@
+version = "0.1"
+backends = ["trainium"]
+
+[agent]
+domain = "kernel-writing"
+
+[accuracy]
+command = ["env", "AB_REF_TREE=/work/ref-510", "AB_CACHE=/work/ab-cache/510", "REF_FLAGS=COSMOS3_GEN_ATTN_NKI=1,COSMOS3_GEN_AR_BF16=1", "CAND_FLAGS=COSMOS3_GEN_ATTN_NKI=1,COSMOS3_GEN_AR_BF16=1", "/work/venv/bin/python", "/work/eval/check.py"]
+timeout_seconds = 5400
+
+[benchmark]
+command = ["env", "AB_REF_TREE=/work/ref-510", "AB_CACHE=/work/ab-cache/510", "REF_FLAGS=COSMOS3_GEN_ATTN_NKI=1,COSMOS3_GEN_AR_BF16=1", "CAND_FLAGS=COSMOS3_GEN_ATTN_NKI=1,COSMOS3_GEN_AR_BF16=1", "/work/venv/bin/python", "/work/eval/measure93.py"]
+timeout_seconds = 5400
+
+[benchmark.result]
+json_argument = "--output-json"
+metric = "time_ratio"
+
+[catalogue]
+domain = "kernel-writing"
+
+[catalogue.hardware]
+accelerator = "AWS Trainium2"
+count = 1
+vendor = "aws"

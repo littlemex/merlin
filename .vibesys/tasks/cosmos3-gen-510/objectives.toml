@@ -1,0 +1,10 @@
+# Candidate time over the reference tree's, full 36-layer gen calls (geometric mean of the two 93-frame calls); lower is better.
+# One sample is already a comparison of two alternating rounds. The noise floor must stand in the objective: under [pareto] vibesys ignores it for a
+# task with one objective and asks for three samples a side.
+samples = 1
+
+[[objective]]
+name = "time_ratio"
+direction = "min"
+relative_noise = 0.01
+min_gain = 0.02
