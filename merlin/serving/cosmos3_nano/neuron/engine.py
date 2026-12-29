@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import os
 from collections import OrderedDict, deque
+from functools import partial
 from typing import NamedTuple
 
 import torch
@@ -476,7 +477,6 @@ class TPEngine:
 
     def __init__(self, model: str, rank: int, tp: int, dev=None, layers: int | None = None, log=print,
                  dec_group: int = DEC_GROUP):
-        from functools import partial
 
         import libtorch_neuronx_lite  # noqa: F401  registers the PrivateUse1 "neuron" device
 
