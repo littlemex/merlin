@@ -85,9 +85,8 @@ def _row_max(qn, qh, kh, bias, eye, nk, f32, bf16):
         if j == 0:
             nisa.tensor_scalar(dst=top[:, 0:qn], data=s[:, 0:qn], op0=nl.add, operand0=bias[:, j:j + 1])
         else:
-            m = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=m[:, 0:qn], data=s[:, 0:qn], op0=nl.add, operand0=bias[:, j:j + 1])
-            nisa.tensor_tensor(dst=top[:, 0:qn], data1=top[:, 0:qn], data2=m[:, 0:qn], op=nl.maximum)
+            nisa.scalar_tensor_tensor(dst=top[:, 0:qn], data=s[:, 0:qn], op0=nl.add, operand0=bias[:, j:j + 1],
+                                      op1=nl.maximum, operand1=top[:, 0:qn])
     # Reduce over the partitions. The transposes are bf16: round the maximum to bf16 first; exp(S - max) only needs a
     # value near it (|error| <= 2^-9 relative: 1072 * sqrt(128) / 512 = 24 unscaled, 2.1 in the exponent), and the same
     # value scales every key of the query, so the softmax is unchanged.
