@@ -429,7 +429,7 @@ class TPEngine:
         """``in_g``'s input [Nb, C + 2] on the device from the vision rows x [N, C + 1]: a column of ones after the patch,
         zero rows after N. Written in one pass into a host buffer kept per padded length; every real row is overwritten, and
         ``.to`` has copied the buffer when it returns. One thread: all ranks do this at the same moment, with more torch
-        threads (17) than CPUs (12), and the slowest rank holds up the first all-reduce (4 to 6 ms against 1)."""
+        threads (17) than CPUs (12), and the slowest rank holds up the first all-reduce (5 to 8 ms against 2)."""
         N, c = x.shape[0], x.shape[1] - 1
         host, n = self.in_bufs.pop(Nb, (None, N))
         threads = torch.get_num_threads()
