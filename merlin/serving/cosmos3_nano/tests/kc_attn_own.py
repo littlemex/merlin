@@ -30,7 +30,7 @@ keep = torch.arange(M) < M - 100
 real = torch.arange(n) < n - 100
 k[~keep], v[~keep] = 7, 100
 if sim:  # one real query of head 5 (KV head 1) and one padded query overflow
-    q[n // 2, 5] = q[n - 1, 5] = 40 * k[ub + 5, 1]
+    q[n // 2, 5] = q[n - 1, 5] = 40 * k[-(-ub // 128) * 128 + 5, 1]  # that key is not in the sample
 np16 = lambda t: t.contiguous().float().numpy().astype(ml_dtypes.bfloat16)  # noqa: E731
 mask = lambda m: torch.where(m, 0.0, G.MASKED).float()[:, None].numpy()  # noqa: E731
 ins = dict(qT=np16(q.permute(1, 2, 0).reshape(nq * 128, n)), kT=np16(k.permute(1, 2, 0).reshape(nkv * 128, M)),
