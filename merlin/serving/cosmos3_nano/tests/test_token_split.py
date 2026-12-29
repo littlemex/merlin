@@ -108,6 +108,27 @@ def test_und_heads_of_all_ranks(monkeypatch):
             assert a.shape == (S, NKV * HD) and torch.equal(a[:m], b[:m].reshape(m, -1)) and not a[m:].any()
 
 
+@pytest.mark.parametrize("N,U", [(9360, 76), (2050, 130)])
+def test_split_geometry(N, U, monkeypatch):
+    pytest.importorskip("merlin.serving.cosmos3_nano.neuron.gen_attn_nki")
+    monkeypatch.setattr(E, "_gather", lambda t: torch.cat([t] * TP))
+    Ub, Nb = E.bucket(U, E.UND_BUCKETS), E.bucket(N, E.GEN_BUCKETS, E.GEN_ALIGN, E.GEN_MAX)
+    kv = [tuple(torch.randn(Ub, 1, HD) for _ in range(2)) for _ in range(2)]
+    cos = E.TPEngine._pad(torch.randn(N, HD), Nb, 1.0)
+    n, S = E.split_lengths(N, U, TP)
+    seen = []
+    for rank in range(TP):
+        e = object.__new__(E.TPEngine)
+        e.__dict__.update(dev=torch.device("cpu"), L=2, tp=TP, rank=rank, und_kv={"u": (kv, U, Ub)}, und_all_gs={}, _comp=lambda f: f,
+                          _throttle=lambda t: t)
+        cs, _, qm, kvs, km = e._split_geometry("u", cos, cos, N)
+        assert torch.equal(cs, cos[rank * n:(rank + 1) * n]) and torch.equal(qm, km[S + rank * n:S + (rank + 1) * n])
+        assert km.shape == (S + TP * n, 1) and all(t.shape == (S, TP * HD) for pair in kvs for t in pair)
+        seen.append(qm[:, 0] == 0)
+    real = km[:, 0] == 0
+    assert real[:U].all() and not real[U:S].any() and torch.equal(torch.cat(seen), torch.arange(TP * n) < N)
+
+
 def test_split_lengths():
     assert E.split_lengths(9360, 76, 4) == E.split_lengths(9360, 63, 4) == (2340, 112)
     for N in (*range(2049, 2100), 9345, 9359, 9361, 9472, 16384):
