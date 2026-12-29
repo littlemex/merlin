@@ -17,6 +17,9 @@ row sums. The maximum is needed: on real activations the row maxima of this mode
 what a fixed exp offset covers. The key mask is a per-partition bias, so padding costs nothing. PE work per 128 keys x
 512 queries: three matmuls.
 
+The matmuls leave ``accumulate`` unset on purpose: nc_transpose cannot set it, and neuronx-cc 2.28 refuses a program
+that mixes both (NCC_ILMM003). The compiler infers it: the first write to a PSUM tile overwrites, later ones add.
+
 LNC=2: the two programs take the KV heads (each with its nq / nkv query heads); they share no intermediate.
 """
 
@@ -108,7 +111,7 @@ def _chunk(oT, h, q0, qn, qh, kh, vh, bias, ones, nk, inv_sqrt, vec, gps, f32, b
         d = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=d[:, 0:qn], data1=s[:, 0:qn], data2=rmax[:, 0:qn], op=nl.subtract)
         nisa.activation(dst=e[:, 0:qn], op=nl.exp, data=d[:, 0:qn], scale=inv_sqrt, bias=bias[:, j:j + 1])
-        nisa.nc_matmul(dst=acc[:, 0:qn], stationary=vh[:, j, :], moving=e[:, 0:qn], accumulate=(j > 0))
+        nisa.nc_matmul(dst=acc[:, 0:qn], stationary=vh[:, j, :], moving=e[:, 0:qn])
         w = j % 2
         eng = gps if w else vec
         if j < 2:
@@ -124,7 +127,7 @@ def _chunk(oT, h, q0, qn, qh, kh, vh, bias, ones, nk, inv_sqrt, vec, gps, f32, b
     nisa.tensor_tensor(dst=lo[:, 0:qn], data1=sums[0][:, 0:qn], data2=hi[:, 0:qn], op=nl.subtract)
     den = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)
     nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones, moving=hi[:, 0:qn])
-    nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones, moving=lo[:, 0:qn], accumulate=True)
+    nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones, moving=lo[:, 0:qn])
     rc = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
     nisa.reciprocal(dst=rc[:, 0:qn], data=den[:, 0:qn])
     out = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
