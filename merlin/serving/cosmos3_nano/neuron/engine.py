@@ -62,6 +62,7 @@ DEN_LIMIT = 1.0e30
 # NRT queues at most ~63 executions per core: wait on the output of the launch LAG back (never the newest), which
 # bounds the queue without draining it (method from glm5_flash's engine). 12 overflowed in ar_prefill.
 LAG = 4
+IN_BUFS = 4  # padded lengths whose input buffers (host and device) are kept
 
 
 def wait(t) -> None:
@@ -368,6 +369,7 @@ class TPEngine:
         self.und_kv: OrderedDict[str, tuple] = OrderedDict()  # handle -> (per-layer [(k, v)], U, Ub)
         self.gen_geom: dict[str, tuple] = {}  # handle -> (N, cos, sin, key mask) on the device
         self.ar = None  # AR decode state
+        self.in_bufs: OrderedDict[int, list] = OrderedDict()  # padded length -> ``_rows``' buffers
         self.row0 = torch.zeros(1, dtype=torch.int64).to(self.dev)
         self._pend: deque = deque()
 
@@ -422,6 +424,31 @@ class TPEngine:
             return t
         pad = torch.full((n - t.shape[0],) + tuple(t.shape[1:]), value, dtype=t.dtype)
         return torch.cat([t, pad], 0)
+
+    def _rows(self, x: torch.Tensor, Nb: int) -> torch.Tensor:
+        """``in_g``'s input [Nb, C + 2] on the device from the vision rows x [N, C + 1]: a column of ones after the patch,
+        zero rows after N. Written in one pass into a host buffer and copied into a device tensor, both kept per padded
+        length (fresh ones cost page faults and an allocation in every call). Every real row is overwritten."""
+        N, c = x.shape[0], x.shape[1] - 1
+        s = self.in_bufs.get(Nb)
+        if s is None:
+            host = torch.zeros(Nb, c + 2, dtype=BF16)
+            s = self.in_bufs[Nb] = [host, host.to(self.dev), 0, None]
+            while len(self.in_bufs) > IN_BUFS:
+                self.in_bufs.popitem(last=False)
+        self.in_bufs.move_to_end(Nb)
+        host, dev, n, reader = s
+        if reader is not None:  # the launch that reads ``dev`` has finished before it is overwritten
+            wait(reader)
+            s[3] = None
+        if n != N:
+            host.zero_()
+            host[:N, c] = 1
+            s[2] = N
+        host[:N, :c] = x[:, :c]
+        host[:N, c + 1:] = x[:, c:]
+        dev.copy_(host)
+        return dev
 
     def und(self, handle: str, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
         """Run the und tower on the prompt (host tensors), keep its per-layer K/V under ``handle``. -> h [U, H]."""
@@ -491,10 +518,11 @@ class TPEngine:
         if t_emb is None:
             xd = self._pad(x.to(BF16), Nb).to(self.dev)
         else:
-            c = x.shape[1] - 1
-            p = self._pad(torch.cat([x[:, :c], torch.ones(N, 1, dtype=BF16), x[:, c:]], 1), Nb).to(self.dev)
+            p = self._rows(x, Nb)
             td = t_emb.to(self.dev)
             xd = self._throttle(self.in_g(p, td, *self.in_dev))
+            if Nb in self.in_bufs:
+                self.in_bufs[Nb][3] = xd
             self._check("proj_in", xd, self._in_host, p, td)
         pred = None
         if G > 1:

@@ -32,7 +32,7 @@ def _engine(cfg, src):
     e.in_g = E.in_body
     e.out_g = partial(E.out_body, eps=cfg.rms_norm_eps)
     e._load_heads(src)
-    e.pred, e.und_kv, e.gen_geom, e._pend = None, OrderedDict(), {}, deque()
+    e.pred, e.und_kv, e.gen_geom, e._pend, e.in_bufs = None, OrderedDict(), {}, deque(), OrderedDict()
     return e
 
 
