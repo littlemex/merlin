@@ -47,6 +47,7 @@ GEN_BUCKETS = (128, 256, 512, 1024, 2048)
 # disk): 480p x 93 frames = 9360 tokens runs at 9472 (2.66 s/call) instead of a 10240 bucket (3.03 s/call).
 GEN_ALIGN = 256
 GEN_MAX = 16384
+GEN_MAX_NKI = 22528  # with the attention kernel, whose scores never reach HBM: 720p x 93 frames = 22080 tokens
 Q_CHUNK = 1024  # gen attention query chunk (1024 / 2048 / 4096 measured equal at 93 frames)
 CTX_BUCKETS = (512, 1024, 2048, 4096)  # Reasoner KV cache lengths
 KV_SLOTS = 4  # und K/V sets kept for diffusion (cond + uncond of 2 prompts)
@@ -916,7 +917,7 @@ class TPEngine:
         kv, U, Ub = self.und_kv[handle]
         self.und_kv.move_to_end(handle)
         N = x.shape[0]
-        Nb = bucket(N, GEN_BUCKETS, GEN_ALIGN, GEN_MAX)
+        Nb = bucket(N, GEN_BUCKETS, GEN_ALIGN, GEN_MAX if _GEN_ATTN is None else GEN_MAX_NKI)
         nki, G = gen_plan(Nb, self.L, _GEN_ATTN is not None, *self.gen_small)
         sampled = nki and Nb > GEN_SAMPLED_MIN
         split = sampled and bool(self.split_w)
