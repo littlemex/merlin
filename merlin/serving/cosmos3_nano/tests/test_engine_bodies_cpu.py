@@ -145,3 +145,24 @@ def test_gen_plan_groups_only_small_opt_in_calls():
         assert E.gen_plan(nb, 2, True, False, 12) == (False, 1)  # layer count not a multiple of the group
     for nb in (1024, 9472):
         assert E.gen_plan(nb, 36, True) == (True, 1)
+
+
+@pytest.mark.parametrize("nb,flag,want", [(8, True, "bf16"), (4, True, "fp32"), (8, False, "fp32")])
+@pytest.mark.parametrize("group", [False, True])
+def test_gen_all_reduce_dtype(monkeypatch, nb, flag, want, group):
+    """Both all-reduces of a gen layer are BF16 only with the flag and above GEN_SMALL padded tokens."""
+    used = []
+    monkeypatch.setattr(E, "GEN_SMALL", 4)
+    monkeypatch.setattr(E, "GEN_AR_BF16", flag)
+    monkeypatch.setattr(E, "_ar", lambda t: used.append("fp32") or t)
+    monkeypatch.setattr(E, "_ar_native", lambda t: used.append("bf16") or t)
+    cfg, _, gen = _setup(6)
+    nkv = cfg.num_key_value_heads
+    ku, vu = torch.randn(4, nkv, cfg.head_dim), torch.randn(4, nkv, cfg.head_dim)
+    x, rope, mask = torch.randn(nb, cfg.hidden_size), _rope(cfg, nb), torch.ones(4 + nb, dtype=torch.bool)
+    kw = dict(hd=cfg.head_dim, eps=cfg.rms_norm_eps, tp=2, q_chunk=None)
+    if group:
+        E.gen_group_body(x, *rope, mask, ku, vu, *gen, **kw)
+    else:
+        E.gen_body(x, *rope, ku, vu, mask, *gen, **kw)
+    assert used == [want, want]

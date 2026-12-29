@@ -12,7 +12,8 @@ for both the und and the gen pathway: ~7 GiB BF16) and the same compiled graphs:
   out_g   (h [Nb, H], norm, proj_out w, b)                  -> [Nb, 192]    gen final norm + proj_out (opt-in)
 
 One graph per (kind, shape bucket) is compiled once and called for every layer with that layer's weights.
-The only collectives are the FP32 all-reduces after the row-parallel o_proj / down_proj (2 per layer) and
+The only collectives are the FP32 all-reduces after the row-parallel o_proj / down_proj (2 per layer; BF16
+in long gen calls with COSMOS3_GEN_AR_BF16=1) and
 the head's all-gather. Rank 0 drives: it broadcasts each command over the gloo world group and every rank runs
 the same graph sequence, so the in-graph collectives line up.
 
@@ -72,6 +73,11 @@ def bucket(n: int, buckets, align: int = 0, max_len: int = 0) -> int:
     raise ValueError(f"length {n} exceeds the largest bucket {max(buckets[-1], max_len)}")
 
 
+# Sum the two per-layer all-reduces of long gen calls (above GEN_SMALL padded tokens) in BF16: half the bytes, but it
+# rounds at every ring hop instead of once. Opt-in, a trade of accuracy for time.
+GEN_AR_BF16 = os.environ.get("COSMOS3_GEN_AR_BF16", "0") == "1"
+
+
 # Gen attention as one NKI kernel (gen_attn_nki.py) instead of core.attend's materialized FP32 scores. Opt-in.
 GEN_ATTN_NKI = os.environ.get("COSMOS3_GEN_ATTN_NKI", "0") == "1"
 
@@ -120,6 +126,17 @@ def _ar(t):
     return fc.all_reduce(t.to(torch.float32), "sum", dist.group.WORLD).to(t.dtype)
 
 
+def _ar_native(t):
+    import torch.distributed._functional_collectives as fc
+
+    return fc.all_reduce(t, "sum", dist.group.WORLD)
+
+
+def gen_ar(nb: int):
+    """The all-reduce of a gen layer padded to ``nb`` tokens. Small calls stay FP32: the reduce is not what bounds them."""
+    return _ar_native if GEN_AR_BF16 and nb > GEN_SMALL else _ar
+
+
 # ----------------------------------------------------------------------------------------- graph bodies
 # Module-level pure functions: dynamo caches one graph per input-shape signature.
 
@@ -132,7 +149,7 @@ def und_body(x, cos, sin, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: i
 def gen_body(x, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int, eps: float,
              tp: int, q_chunk: int, nki: bool = False):
     w = C.PathW(ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd)
-    ar = _ar if tp > 1 else None
+    ar = gen_ar(x.shape[0]) if tp > 1 else None
     if nki:
         return gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar)
     return C.gen_layer(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar=ar, q_chunk=q_chunk)
