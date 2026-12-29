@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import os
 from collections import OrderedDict, deque
+from functools import partial
 from typing import NamedTuple
 
 import torch
@@ -214,8 +215,10 @@ def gen_attn_own_self_test(comp, dev, nq: int, nkv: int, hd: int, n: int, tp: in
     # |q| after the QK norm: about 26 sqrt(hd), so a query along a key scores about 300 and a random one at most about 130
     qn = (26 * (0.5 + (torch.arange(hd) * 7 % hd) / hd)).to(BF16)
 
-    def peaked(i, share):  # raw query i that ends up along generated key 5, which is not in the sample (share 1), or partly
-        y = C.apply_rope(k[Ub + 5:Ub + 6].float(), cos[i:i + 1].float(), -sin[i:i + 1].float())[0] / qn.float()
+    key = -(-Ub // 128) * 128 + 5
+
+    def peaked(i, share):  # raw query i that ends up along that key, which is not in the sample (share 1), or partly
+        y = C.apply_rope(k[key:key + 1].float(), cos[i:i + 1].float(), -sin[i:i + 1].float())[0] / qn.float()
         y, e = (t / t.norm(dim=-1, keepdim=True) for t in (y.repeat_interleave(nq // nkv, 0), q[i]))
         return share * y + (1 - share**2) ** 0.5 * e
 
@@ -249,6 +252,13 @@ def gen_attn_own_self_test(comp, dev, nq: int, nkv: int, hd: int, n: int, tp: in
         print(msg, flush=True)
         raise RuntimeError(msg)
     return err
+
+
+def split_lengths(N: int, U: int, tp: int) -> tuple[int, int]:
+    """(n, S) of a token-split call with N generated and U prompt tokens: n = N / tp own tokens, rounded up to the multiple of 4 the
+    attention kernel takes, and S >= U prompt rows, which fill the keys up to a multiple of 128: S + tp n = (U + tp n) rounded up."""
+    n = -(-N // (4 * tp)) * 4
+    return n, -(-(U + tp * n) // 128) * 128 - tp * n
 
 
 def split_self_test(comp, dev, rank: int, tp: int, n: int, width: int, ln2, wm, eps: float) -> float:
@@ -371,9 +381,8 @@ def split_finish(x, o, w: SplitW):
 
 
 def gen_split_body(x, den, cos, sin, und_k, und_v, kmask, qmask, cosT, sinT, *w, hd: int, eps: float, tp: int):
-    """``gen_sampled_body`` on this rank's tokens x [Nb / tp, H], with their cos, sin [Nb / tp, hd] (and transposed) and
-    qmask [Nb / tp, 1] (kmask's rows).
-    und_k, und_v [Ub, nkv hd]: all KV heads (``und_all_body``)."""
+    """``gen_sampled_body`` on this rank's tokens x [n, H], with their cos, sin [n, hd] (and transposed) and
+    qmask [n, 1] (kmask's rows; ``split_lengths``). und_k, und_v [S, nkv hd]: all KV heads (``und_all_body``)."""
     w = SplitW(*w)
     kvw = und_k.shape[1]
     q, k, v = split_project(x, w, kvw, eps)
@@ -383,11 +392,14 @@ def gen_split_body(x, den, cos, sin, und_k, und_v, kmask, qmask, cosT, sinT, *w,
     return split_finish(x, oT.t(), w), torch.cat([den[1:], d.amax().reshape(1)])
 
 
-def und_all_body(*kv, tp: int):
-    """This rank's und K and V [Ub, nkv, hd] of some layers -> each [Ub, tp nkv hd], the heads of all ranks. One all-gather."""
-    Ub = kv[0].shape[0]
-    y = _gather(torch.stack([t.reshape(Ub, -1) for t in kv])[None])  # [tp, tensors, Ub, nkv hd]
-    y = y.permute(1, 2, 0, 3).reshape(len(kv), Ub, -1)
+def und_all_body(*kv, tp: int, S: int):
+    """This rank's und K and V [Ub, nkv, hd] of some layers -> each [S, tp nkv hd]: the first S rows (zeros, which the key mask
+    hides, after row Ub), the heads of all ranks. One all-gather."""
+    y = torch.stack([t.reshape(t.shape[0], -1)[:S] for t in kv])[None]
+    if y.shape[2] < S:
+        y = torch.cat([y, y.new_zeros(1, y.shape[1], S - y.shape[2], y.shape[3])], 2)
+    y = _gather(y)  # [tp, tensors, S, nkv hd]
+    y = y.permute(1, 2, 0, 3).reshape(len(kv), S, -1)
     return tuple(y[i] * 1.0 for i in range(len(kv)))
 
 
@@ -501,7 +513,6 @@ class TPEngine:
 
     def __init__(self, model: str, rank: int, tp: int, dev=None, layers: int | None = None, log=print,
                  dec_group: int = DEC_GROUP):
-        from functools import partial
 
         import libtorch_neuronx_lite  # noqa: F401  registers the PrivateUse1 "neuron" device
 
@@ -548,7 +559,7 @@ class TPEngine:
         self.gen_gs = {n: comp(partial(gen_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
         self.gen_smp_g = comp(partial(gen_sampled_body, **kw))
         self.gen_split_g, self.gather_g = comp(partial(gen_split_body, **kw)), comp(gather_body)
-        self.und_all_g = comp(partial(und_all_body, tp=tp))
+        self.und_all_gs: dict = {}  # prompt rows S -> compiled ``und_all_body``
         self.gen_grp_gs = {n: comp(partial(gen_group_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
         self.gen_small = (GEN_SMALL_NKI, GEN_GROUP)
         self.dec_g = comp(partial(dec_body, **kw))
@@ -561,13 +572,13 @@ class TPEngine:
             self._load_heads(src)
         # sampled attention: one row sum per layer; the length is the config's, so that graphs do not depend on ``layers``
         self.den0 = torch.zeros(cfg.num_hidden_layers, dtype=torch.float32).to(self.dev)
-        self._split_ok: set = set()  # (Nb, Ub) that passed the token-split self-test
+        self._split_ok: set = set()  # (n, S) of ``split_lengths`` that passed the token-split self-test
         self._comp, self._sampled_ok = comp, set()  # (N, Ub) that passed the self-test
         self.den_seen, self.reruns = 0.0, 0  # largest row sum of this rank's calls, calls computed again
-        self.pred: torch.Tensor | None = None  # [Nb, C] prediction rows of the last gen from patches, on the device
+        self.pred: torch.Tensor | None = None  # [N padded, C] prediction rows of the last gen from patches, on the device
         self.und_kv: OrderedDict[str, tuple] = OrderedDict()  # handle -> (per-layer [(k, v)], U, Ub)
         self.gen_geom: dict[str, tuple] = {}  # handle -> (N, cos, sin, key mask) on the device
-        # handle -> ((cos, sin), (query mask, cos^T, sin^T), all of the own tokens, und K/V of all heads per layer), for the token-split layers
+        # handle -> ((cos, sin), (query mask, cos^T, sin^T), all of the own tokens, und K/V of all heads per layer, key mask)
         self.split_geom: dict[str, tuple] = {}
         self.ar = None  # AR decode state
         self.row0 = torch.zeros(1, dtype=torch.int64).to(self.dev)
@@ -654,29 +665,37 @@ class TPEngine:
         self._sampled_ok.add((Nb, Ub))
         self.log(f"rank {self.rank}: sampled gen attention self-test at {Nb} x {Ub + Nb}: relative error {err:.2e}")
 
-    def _split_self_test(self, Nb: int, Ub: int) -> None:
-        if (Nb, Ub) in self._split_ok:
+    def _split_self_test(self, n: int, S: int) -> None:
+        if (n, S) in self._split_ok:
             return
-        w, cfg, n = self.split_w[0], self.cfg, Nb // self.tp
+        w, cfg = self.split_w[0], self.cfg
         a = gen_attn_own_self_test(self._comp, self.dev, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, n,
-                                   self.tp, Ub, cfg.rms_norm_eps)
+                                   self.tp, S, cfg.rms_norm_eps)
         m = split_self_test(self._comp, self.dev, self.rank, self.tp, n, 2 * cfg.num_key_value_heads * cfg.head_dim, w.ln2,
                             w.wm, cfg.rms_norm_eps)
-        self._split_ok.add((Nb, Ub))
-        self.log(f"rank {self.rank}: token-split self-test at {n} of {Ub + Nb} tokens: all-gather exact, relative error of the "
+        self._split_ok.add((n, S))
+        self.log(f"rank {self.rank}: token-split self-test at {n} of {S + self.tp * n} tokens: all-gather exact, relative error of the "
                  f"attention kernel {a:.2e}, of the MLP kernel {m:.2e}")
 
-    def _split_geometry(self, handle: str, cos, sin, kmask) -> tuple:
-        """``split_geom`` of a handle from the padded host tables of all tokens."""
-        kv, _, Ub = self.und_kv[handle]
-        n = cos.shape[0] // self.tp
+    def _split_geometry(self, handle: str, cos, sin, N: int) -> tuple:
+        """``split_geom`` of a handle from the padded host tables of all tokens, N of them real."""
+        from .gen_attn_nki import MASKED
+
+        kv, U, _ = self.und_kv[handle]
+        n, S = split_lengths(N, U, self.tp)
+        keep = torch.zeros(S + self.tp * n, dtype=torch.bool)
+        keep[:U] = True
+        keep[S:S + N] = True
+        kmask = torch.where(keep, 0.0, MASKED).to(torch.float32)[:, None]
         own = slice(self.rank * n, (self.rank + 1) * n)
         put = lambda t: t.contiguous().to(self.dev)  # noqa: E731
-        rows = (put(cos[own]), put(sin[own])), (put(kmask[Ub:][own]), put(cos[own].t()), put(sin[own].t()))
+        rows = (put(cos[own]), put(sin[own])), (put(kmask[S:][own]), put(cos[own].t()), put(sin[own].t()))
+        if S not in self.und_all_gs:
+            self.und_all_gs[S] = self._comp(partial(und_all_body, tp=self.tp, S=S))
         group, flat = GEN_GROUP if self.L % GEN_GROUP == 0 else 1, []
         for i in range(0, self.L, group):
-            flat += self._throttle(self.und_all_g(*[t for pair in kv[i:i + group] for t in pair]))
-        return (*rows, list(zip(flat[::2], flat[1::2])))
+            flat += self._throttle(self.und_all_gs[S](*[t for pair in kv[i:i + group] for t in pair]))
+        return (*rows, list(zip(flat[::2], flat[1::2])), kmask.to(self.dev))
 
     def _sampled_failed(self, den: torch.Tensor) -> bool:
         """Did any softmax row sum of this call exceed DEN_LIMIT (or is NaN) on any rank? The ranks agree on the
@@ -719,7 +738,7 @@ class TPEngine:
             self.gen_geom[handle] = (N, cos.to(self.dev), sin.to(self.dev), kmask.to(self.dev))
             self.split_geom.pop(handle, None)
             if split:
-                self.split_geom[handle] = self._split_geometry(handle, cos, sin, kmask)
+                self.split_geom[handle] = self._split_geometry(handle, cos, sin, N)
         n0, cd, sd, md = self.gen_geom[handle]
         assert n0 == N, (n0, N)
         if t_emb is None:
@@ -737,7 +756,7 @@ class TPEngine:
             self._check("proj_in", h, self._in_host, p, td)
             return h
 
-        n = Nb // self.tp
+        n, S = split_lengths(N, U, self.tp)
         xd = embed(rows[self.rank * n:(self.rank + 1) * n].contiguous() if split else rows)
         pred = None
         if G > 1:
@@ -753,10 +772,10 @@ class TPEngine:
             if sampled:
                 x0, den = xd, self.den0
                 if split:
-                    self._split_self_test(Nb, Ub)
-                    rope, own, kv_all = self.split_geom[handle]
+                    self._split_self_test(n, S)
+                    rope, own, kv_all, ms = self.split_geom[handle]
                     for w, (k, v) in zip(self.split_w, kv_all):
-                        xd, den = self._throttle(self.gen_split_g(xd, den, *rope, k, v, md, *own, *w))
+                        xd, den = self._throttle(self.gen_split_g(xd, den, *rope, k, v, ms, *own, *w))
                     xd = self._throttle(self.gather_g(xd))
                 else:
                     self._sampled_self_test(Nb, Ub)

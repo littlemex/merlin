@@ -4,7 +4,8 @@ overflow statistic, layouts) for the queries of one rank against the keys of all
 ``gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn)`` -> (oT, den). qT [nq hd, n]: this rank's n queries, all heads, as the projection
 gives them: QK norm (weight qn [hd]) and RoPE (cosT, sinT [hd, n]) run in here, behind the matmuls; kT [nkv hd, M] (normed and rotated), v [M, nkv hd],
 kbias [M, 1]: prompt keys, then the N = RANKS * n generated ones; qbias [n, 1]: 0 for a real query, MASKED for padding.
-oT [nq hd, n]; den [nkv, blocks of the KV head]. n need not be a multiple of 128 (2368 = 18.5 x 128); M must be.
+oT [nq hd, n]; den [nkv, blocks of the KV head]. n is a multiple of 4 (2340 for 9360 tokens), M of 128; the M - N prompt keys take what
+is left, so the first generated keys can share a 128-key tile with the last prompt keys.
 
 A program handles several KV heads in one pipeline: the next head's K and V are loaded behind the matmuls of the current one
 (two buffers of 2 x 2 M bytes per partition, 77 KB at M = 9600).
@@ -197,7 +198,7 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
     N = RANKS * n
     nq, nkv = qT.shape[0] // HD, kT.shape[0] // HD
     g = nq // nkv
-    assert N % P == 0 and M % P == 0 and M > N and nq % nkv == 0 and tuple(v.shape) == (M, nkv * HD), (qT.shape, kT.shape)
+    assert n % 4 == 0 and M % P == 0 and M > N and nq % nkv == 0 and tuple(v.shape) == (M, nkv * HD), (qT.shape, kT.shape)
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     pid = nl.program_id(0) if nl.program_ndim() else 0
     nk = M // P
@@ -230,7 +231,8 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
     bias = nl.ndarray((P, nk), dtype=f32, buffer=nl.sbuf)  # bias[p, j] of key j * 128 + p
     nisa.dma_copy(dst=bias, src=kbias.ap(pattern=[[1, P], [P, nk]], offset=0))
     ub = M - N
-    # first key of each 128-key block of the sample; the last generated window may overlap the one before it
+    # first key of each 128-key block of the sample; the last prompt block may run into the generated keys, and the last
+    # generated window may overlap the one before it
     starts = list(range(0, ub, P)) + [ub + min(a, N - P * STRIDE) for a in range(0, N, P * STRIDE)]
     nc = len(starts)
     spread = nk >= 7 * GAP + nc  # else (few keys) the next block's 7 preparation steps all run at the first key tile

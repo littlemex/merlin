@@ -98,7 +98,7 @@ def test_gen_reruns_the_whole_call_from_the_kept_input(monkeypatch, den, rerun):
     monkeypatch.setattr(E, "_GEN_ATTN", object())
     monkeypatch.setattr(E, "GEN_SAMPLED_MIN", 2048)
     e = object.__new__(E.TPEngine)
-    e.__dict__.update(dev=torch.device("cpu"), L=2, tp=1, rank=0, gen_small=(True, 12), gen_w=[(0,), (1,)], gen_geom={},
+    e.__dict__.update(dev=torch.device("cpu"), L=2, tp=1, rank=0, gen_small=(True, 12), gen_w=[(0,), (1,)], gen_geom={}, split_geom={}, split_w=[],
                       und_kv=E.OrderedDict(h=([(None, None)] * 2, 4, 128)), den0=torch.zeros(2), den_seen=0.0, reruns=0,
                       _pend=E.deque(), _sampled_self_test=lambda *a: None, pred=None, log=print,
                       gen_gs={True: lambda x, *a: x + 10},

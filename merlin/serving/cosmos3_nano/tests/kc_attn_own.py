@@ -34,8 +34,9 @@ ang = torch.arange(n)[:, None] * C.rope_inv_freq(128, 1e4)
 cos, sin = (t.repeat(1, 2).bfloat16() for t in (ang.cos(), ang.sin()))
 qn = (20 * (0.5 + (torch.arange(128) * 7 % 128) / 128)).bfloat16()
 if sim:  # one real query of head 5 (KV head 1) and one padded query overflow
+    top = -(-ub // 128) * 128 + 5  # a key that is not in the sample
     for i in (n // 2, n - 1):  # the raw query whose rotation is 40 x that key
-        q[i, 5] = 40 * k[ub + 5, 1] if not own else C.apply_rope(40 * k[ub + 5, 1][None, None].float(), cos[i:i + 1].float(), -sin[i:i + 1].float())[0, 0] / qn.float()
+        q[i, 5] = 40 * k[top, 1] if not own else C.apply_rope(40 * k[top, 1][None, None].float(), cos[i:i + 1].float(), -sin[i:i + 1].float())[0, 0] / qn.float()
 mask = lambda m: torch.where(m, 0.0, G.MASKED).float()[:, None].numpy()  # noqa: E731
 ins = dict(qT=np16(q.permute(1, 2, 0).reshape(nq * 128, n)), kT=np16(k.permute(1, 2, 0).reshape(nkv * 128, M)),
            v=np16(v.reshape(M, nkv * 128)), kbias=mask(keep), **(dict(qbias=mask(real), cosT=np16(cos.t()), sinT=np16(sin.t()), qn=np16(qn)) if own else {}))

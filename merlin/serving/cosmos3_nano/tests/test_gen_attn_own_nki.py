@@ -15,13 +15,14 @@ LIMIT = 1.0e30
 
 
 @pytest.mark.skipif(os.environ.get("NKI_SIMULATOR") != "1", reason="needs NKI_SIMULATOR=1")
-@pytest.mark.parametrize("n,pad,nkv", [(576, 0, 4), (608, 40, 2), (256, 9, 2)])  # last blocks of 64, 96 and 256 queries
-def test_matches_attend_and_tells_an_overflow(n, pad, nkv):
+@pytest.mark.parametrize("n,pad,nkv,ub", [(576, 0, 4, 128), (608, 40, 2, 128), (256, 9, 2, 128), (548, 0, 2, 112), (516, 3, 2, 240)])
+def test_matches_attend_and_tells_an_overflow(n, pad, nkv, ub):
     nki = pytest.importorskip("nki")
     hop = pytest.importorskip("libtorch_neuronx_lite.nki.nki_hop")
     from merlin.serving.cosmos3_nano.neuron import gen_attn_own_nki as G
 
-    ub, N, nq = 128, 4 * n, 4 * nkv
+    N, nq = 4 * n, 4 * nkv
+    off = -(-ub // 128) * 128 + 5  # a generated key that is not in the sample
     M = ub + N
     g = torch.Generator().manual_seed(n)
     q = torch.randn(n, nq, 128, generator=g).to(BF16)
@@ -30,12 +31,12 @@ def test_matches_attend_and_tells_an_overflow(n, pad, nkv):
     qn = (26 * (0.5 + (torch.arange(128) * 7 % 128) / 128)).to(BF16)
     k, v = (torch.randn(M, nkv, 128, generator=g).to(BF16) for _ in range(2))
     keep = torch.arange(M) < M - 100
-    keep[70:ub] = False
+    keep[70:ub] = False  # the prompt's padding
     k[~keep], v[~keep] = 7.0, 100.0
     real = n - pad
 
-    def along(i):  # the raw query i whose rotated form points along key 5, which is not in the sample
-        return C.apply_rope(k[ub + 5:ub + 6].float(), cos[i:i + 1].float(), -sin[i:i + 1].float())[0] / qn.float()
+    def along(i):  # the raw query i whose rotated form points along key off, which is not in the sample
+        return C.apply_rope(k[off:off + 1].float(), cos[i:i + 1].float(), -sin[i:i + 1].float())[0] / qn.float()
 
     kernel = hop.wrap_nki(nki.jit(G.gen_attn))[2]
     mask = lambda m: torch.where(m, 0.0, G.MASKED).float()[:, None]  # noqa: E731

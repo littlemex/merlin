@@ -101,8 +101,44 @@ def test_und_heads_of_all_ranks(monkeypatch):
     k, v = torch.randn(16, NKV, HD), torch.randn(16, NKV, HD)
     sent = [torch.stack([t.chunk(TP, 1)[r].reshape(16, -1) for t in (k, v)])[None] for r in range(TP)]
     monkeypatch.setattr(E, "_gather", lambda t: torch.cat(sent) if torch.equal(t, sent[2]) else None)
-    got = E.und_all_body(k.chunk(TP, 1)[2], v.chunk(TP, 1)[2], tp=TP)
+    got = E.und_all_body(k.chunk(TP, 1)[2], v.chunk(TP, 1)[2], tp=TP, S=16)
     assert torch.equal(got[0], k.reshape(16, -1)) and torch.equal(got[1], v.reshape(16, -1))
+    monkeypatch.setattr(E, "_gather", lambda t: t)  # one rank; fewer and more rows than the prompt's bucket
+    for S in (12, 20):
+        got = E.und_all_body(k, v, tp=1, S=S)
+        for a, b in zip(got, (k, v)):
+            m = min(S, 16)
+            assert a.shape == (S, NKV * HD) and torch.equal(a[:m], b[:m].reshape(m, -1)) and not a[m:].any()
+
+
+@pytest.mark.parametrize("N,U", [(9360, 76), (2050, 130)])
+def test_split_geometry(N, U, monkeypatch):
+    pytest.importorskip("merlin.serving.cosmos3_nano.neuron.gen_attn_nki")
+    monkeypatch.setattr(E, "_gather", lambda t: torch.cat([t] * TP))
+    Ub, Nb = E.bucket(U, E.UND_BUCKETS), E.bucket(N, E.GEN_BUCKETS, E.GEN_ALIGN, E.GEN_MAX)
+    kv = [tuple(torch.randn(Ub, 1, HD) for _ in range(2)) for _ in range(2)]
+    cos = E.TPEngine._pad(torch.randn(N, HD), Nb, 1.0)
+    n, S = E.split_lengths(N, U, TP)
+    seen = []
+    for rank in range(TP):
+        e = object.__new__(E.TPEngine)
+        e.__dict__.update(dev=torch.device("cpu"), L=2, tp=TP, rank=rank, und_kv={"u": (kv, U, Ub)}, und_all_gs={}, _comp=lambda f: f,
+                          _throttle=lambda t: t)
+        (cs, _), (qm, cT, _), kvs, km = e._split_geometry("u", cos, cos, N)
+        assert torch.equal(cs, cos[rank * n:(rank + 1) * n]) and torch.equal(cT, cs.t()) and torch.equal(qm, km[S + rank * n:S + (rank + 1) * n])
+        assert km.shape == (S + TP * n, 1) and all(t.shape == (S, TP * HD) for pair in kvs for t in pair)
+        seen.append(qm[:, 0] == 0)
+    real = km[:, 0] == 0
+    assert real[:U].all() and not real[U:S].any() and torch.equal(torch.cat(seen), torch.arange(TP * n) < N)
+
+
+def test_split_lengths():
+    assert E.split_lengths(9360, 76, 4) == E.split_lengths(9360, 63, 4) == (2340, 112)
+    for N in (*range(2049, 2100), 9345, 9359, 9361, 9472, 16384):
+        for U in (1, 63, 112, 113, 128, 129, 2048):
+            n, S = E.split_lengths(N, U, TP)
+            assert n % 4 == 0 and 0 <= TP * n - N < 16 and (S + TP * n) % 128 == 0 and 0 <= S - U < 128
+            assert TP * n <= E.bucket(N, E.GEN_BUCKETS, E.GEN_ALIGN, E.GEN_MAX)
 
 
 @sim
@@ -113,7 +149,7 @@ def test_own_attention_self_test(monkeypatch):
     from merlin.serving.cosmos3_nano.neuron import gen_attn_own_nki
 
     fn = wrap_nki(nki.jit(gen_attn_own_nki.gen_attn))[2]
-    run = lambda: E.gen_attn_own_self_test(lambda f: f, torch.device("cpu"), 8, 2, 128, 704, 4, 128, 1e-6)  # noqa: E731
+    run = lambda: E.gen_attn_own_self_test(lambda f: f, torch.device("cpu"), 8, 2, 128, 708, 4, 112, 1e-6)  # noqa: E731
     monkeypatch.setattr(E, "_GEN_ATTN_OWN", fn)
     assert run() < 2e-2
     for broken in (lambda *a: (fn(*a)[0] * 1.05, fn(*a)[1]), lambda *a: (fn(*a)[0], fn(*a)[1].clamp(max=1.0))):
