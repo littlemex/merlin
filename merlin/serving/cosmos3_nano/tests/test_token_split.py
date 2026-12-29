@@ -40,24 +40,21 @@ def test_pack_mlp():
 
 def test_four_ranks_give_the_unsplit_layer(monkeypatch):
     w, N = _weights(), 64
-    n, g = N // TP, torch.Generator().manual_seed(1)
+    g = torch.Generator().manual_seed(1)
     x, o = torch.randn(N, H, generator=g), torch.randn(N, NQ * HD, generator=g)
     ang = torch.rand(N, HD // 2, generator=g).repeat(1, 2)
     cos, sin = ang.cos(), ang.sin()
     sw = E.SplitW.of([_shard(w, r) for r in range(TP)])
-    exchange = lambda sent: [torch.stack([s[r] for s in sent]) for r in range(TP)]  # noqa: E731  the all-to-all
-    got = exchange([E.split_send(p, sw, TP, 1e-6) for p in x.chunk(TP)])
-    for r in range(TP):
-        want = C.project_qkv(x, _shard(w, r), cos, sin, HD, 1e-6)
-        assert all(torch.allclose(a, b, atol=1e-5) for a, b in zip(E.split_recv(got[r], sw, cos, sin, HD, NKV // TP, 1e-6), want))
-    back = exchange([o.chunk(TP, 1)[r].reshape(TP, n, -1) for r in range(TP)])
+    p = [E.split_qkv(t, sw, c, s, HD, NKV * HD, 1e-6) for t, c, s in zip(x.chunk(TP), cos.chunk(TP), sin.chunk(TP))]
+    want = C.project_qkv(x, w, cos, sin, HD, 1e-6)
+    assert all(torch.allclose(torch.cat(a).reshape(b.shape), b, atol=1e-5) for a, b in zip(zip(*p), want))
 
     def mlp(xT, ln2, wm):  # the kernel's contract
         h = xT.t()
         return torch.stack([xT, C.mlp(C.rmsnorm(h, ln2, 1e-6), C.PathW(*[None] * 8, *unpack_mlp(wm))).t()])
 
     monkeypatch.setattr(E, "_GEN_MLP", mlp)
-    y = torch.cat([E.split_mlp(E.split_o_proj(p, b, sw), sw.ln2, sw.wm) for p, b in zip(x.chunk(TP), back)])
+    y = torch.cat([E.split_mlp(p + b @ sw.wo, sw.ln2, sw.wm) for p, b in zip(x.chunk(TP), o.chunk(TP))])
     assert torch.allclose(y, C.finish_layer(x, o, w, 1e-6, None), atol=1e-4)
 
 
@@ -84,14 +81,39 @@ def test_mlp_kernel(n, monkeypatch):
 def test_self_test(monkeypatch):
     w = _weights(BF16)
     fn, wm = _kernel(), pack_mlp(w.wg, w.wu, w.wd)
-    monkeypatch.setattr(E, "_a2a", lambda t: t)  # one rank
-    run = lambda: E.split_self_test(lambda f: f, torch.device("cpu"), 0, 1, 256, (64,), w.ln2, wm, 1e-6)  # noqa: E731
+    monkeypatch.setattr(E, "_gather", lambda t: t)  # one rank
+    run = lambda: E.split_self_test(lambda f: f, torch.device("cpu"), 0, 1, 256, 64, w.ln2, wm, 1e-6)  # noqa: E731
     monkeypatch.setattr(E, "_GEN_MLP", fn)
     assert run() < 2e-2
     monkeypatch.setattr(E, "_GEN_MLP", lambda *a: fn(*a) * 1.05)
     with pytest.raises(RuntimeError, match="MLP kernel"):
         run()
     monkeypatch.setattr(E, "_GEN_MLP", fn)
-    monkeypatch.setattr(E, "_a2a", lambda t: t.flip(1))
-    with pytest.raises(RuntimeError, match="all-to-all"):
+    monkeypatch.setattr(E, "_gather", lambda t: t.flip(1))
+    with pytest.raises(RuntimeError, match="all-gather"):
         run()
+
+
+def test_und_heads_of_all_ranks(monkeypatch):
+    k, v = torch.randn(16, NKV, HD), torch.randn(16, NKV, HD)
+    sent = [torch.stack([t.chunk(TP, 1)[r].reshape(16, -1) for t in (k, v)])[None] for r in range(TP)]
+    monkeypatch.setattr(E, "_gather", lambda t: torch.cat(sent) if torch.equal(t, sent[2]) else None)
+    got = E.und_all_body(k.chunk(TP, 1)[2], v.chunk(TP, 1)[2], tp=TP)
+    assert torch.equal(got[0], k.reshape(16, -1)) and torch.equal(got[1], v.reshape(16, -1))
+
+
+@sim
+def test_own_attention_self_test(monkeypatch):
+    nki = pytest.importorskip("nki")
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from merlin.serving.cosmos3_nano.neuron import gen_attn_own_nki
+
+    fn = wrap_nki(nki.jit(gen_attn_own_nki.gen_attn))[2]
+    run = lambda: E.gen_attn_own_self_test(lambda f: f, torch.device("cpu"), 8, 2, 128, 704, 4, 128)  # noqa: E731
+    monkeypatch.setattr(E, "_GEN_ATTN_OWN", fn)
+    assert run() < 5e-3
+    for broken in (lambda *a: (fn(*a)[0] * 1.02, fn(*a)[1]), lambda *a: (fn(*a)[0], fn(*a)[1].clamp(max=1.0))):
+        monkeypatch.setattr(E, "_GEN_ATTN_OWN", broken)
+        with pytest.raises(RuntimeError, match="self-test failed"):
+            run()
