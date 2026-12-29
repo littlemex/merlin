@@ -47,6 +47,10 @@ class WanDecoder:
         self.post_quant = vae.post_quant_conv.to(self.dev)
         dec.to(self.dev)
         self.compile_fn = compile_fn or (lambda f: f)
+        if compile_fn is not None:  # one code object serves every stage and cache state: dynamo's default limit is 8 graphs
+            import torch._dynamo.config as dc
+
+            dc.cache_size_limit, dc.recompile_limit, dc.accumulated_recompile_limit = 1024, 1024, 1 << 20
         self.stages = [self._head_in(dec)] + [self._up(b) for b in dec.up_blocks] + [self._head_out(dec)]
         self.graphs: dict = {}  # (stage, cache pattern, first) -> compiled function
 
