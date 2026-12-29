@@ -27,6 +27,7 @@ def _main(rank, world, a):
         locfree.apply()
     say = lambda *x: print(f"[r{rank}]", *x, flush=True)  # noqa: E731
     eng = TPEngine(a[0], rank, world, log=say if rank == 0 else (lambda *x: None))
+    sync = lambda: dist.all_reduce(torch.zeros(1))  # noqa: E731  (dist.barrier asks for an accelerator)
     calls, gen = [], eng.gen
     eng.gen = lambda *x: (calls.append(x), gen(*x))[1]
     if rank == 0:
@@ -49,7 +50,7 @@ def _main(rank, world, a):
     def timed(args, reps=5):
         ts = []
         for _ in range(reps):
-            dist.barrier()
+            sync()
             t = time.perf_counter()
             gen(*args)
             eng.pred.cpu()
@@ -99,7 +100,7 @@ def _main(rank, world, a):
             for name, f in fns.items():
                 out = f(*args)
                 o = (out if name == "exact" else out[0]).cpu().t().float()[:N]
-                dist.barrier()
+                sync()
                 t = time.perf_counter()
                 for _ in range(20):
                     out = f(*args)
