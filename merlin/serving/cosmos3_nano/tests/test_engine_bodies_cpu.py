@@ -166,3 +166,24 @@ def test_gen_all_reduce_dtype(monkeypatch, nb, flag, want, group):
     else:
         E.gen_body(x, *rope, ku, vu, mask, *gen, **kw)
     assert used == [want, want]
+
+
+@pytest.mark.parametrize("flag,want", [(True, "bf16"), (False, "fp32")])
+def test_kernel_path_takes_the_same_all_reduce(monkeypatch, flag, want):
+    used = []
+    monkeypatch.setattr(E, "GEN_SMALL", 4)
+    monkeypatch.setattr(E, "GEN_AR_BF16", flag)
+    monkeypatch.setattr(E, "_ar", lambda t: used.append("fp32") or t)
+    monkeypatch.setattr(E, "_ar_native", lambda t: used.append("bf16") or t)
+    monkeypatch.setattr(E, "_GEN_ATTN", lambda q, k, v, bias: torch.zeros_like(q))
+    cfg, _, gen = _setup(6)
+    nb, nkv = 8, cfg.num_key_value_heads
+    ku, vu = torch.randn(4, nkv, cfg.head_dim), torch.randn(4, nkv, cfg.head_dim)
+    E.gen_body(torch.randn(nb, cfg.hidden_size), *_rope(cfg, nb), ku, vu, torch.zeros(4 + nb, 1), *gen, hd=cfg.head_dim,
+               eps=cfg.rms_norm_eps, tp=2, q_chunk=None, nki=True)
+    assert used == [want, want]
+
+
+def test_all_reduce_threshold(monkeypatch):
+    monkeypatch.setattr(E, "GEN_AR_BF16", True)
+    assert E.gen_ar(512) is E._ar and E.gen_ar(1024) is E._ar_native  # 512 is a bucket, 1024 the next one
