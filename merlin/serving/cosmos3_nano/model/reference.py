@@ -115,6 +115,52 @@ class Cosmos3Omni:
             h, kv = self.backbone.und(self.heads.embed[torch.tensor([tok])], cos, sin, past=kv)
         return out
 
+    def _und_kv(self, input_ids, text_indexes, position_ids, und_len, inputs):
+        """The prompt's und K/V: held (``cache_und``), or computed from ``inputs()`` -> (x, cos, sin)."""
+        kv = None
+        key = None
+        if self.cache_und:
+            key = self._und_key(input_ids, text_indexes, position_ids, und_len)
+            kv = self._und_cache.get(key)
+        if kv is None:
+            _, kv = self.backbone.und(*inputs())
+            self.stats["und_runs"] += 1
+            if key is not None:
+                self._und_cache[key] = kv
+                while len(self._und_cache) > self.und_slots:
+                    self._und_cache.popitem(last=False)
+        else:
+            self._und_cache.move_to_end(key)
+            self.stats["und_hits"] += 1
+        return kv
+
+    # ------------------------------------------------------------------ vision-only step with the heads on the device
+    @staticmethod
+    def _one_step_vision(text_indexes, und_len, sequence_length, vision_sequence_indexes, vision_timesteps) -> bool:
+        """The text is the und part, the gen part is exactly the vision tokens in order, all at one timestep."""
+        return (vision_timesteps.numel() > 0 and bool((vision_timesteps == vision_timesteps[0]).all())
+                and (text_indexes.numel() == 0 or int(text_indexes.max()) < und_len)
+                and torch.equal(vision_sequence_indexes, torch.arange(und_len, sequence_length)))
+
+    def _forward_patches(self, input_ids, text_indexes, position_ids, und_len, tokens, shapes, mse_loss_indexes,
+                         timesteps, noisy_frames) -> list[torch.Tensor]:
+        """``forward`` for ``_one_step_vision`` calls: the host carries patches, the backbone the hidden states."""
+        cfg = self.cfg
+        pv, orig_shapes = P.patchify(tokens, cfg.latent_patch_size, cfg.latent_channel)
+        noisy = torch.zeros(pv.shape[0], 1, dtype=self.dtype)
+        noisy[P.noisy_token_index(noisy_frames, shapes)] = 1
+
+        def und_inputs():
+            x = torch.zeros((und_len, cfg.hidden_size), dtype=self.dtype)
+            x[text_indexes] = self.heads.embed[input_ids]
+            return (x, *self.rope(position_ids[..., :und_len]))
+
+        kv = self._und_kv(input_ids, text_indexes, position_ids, und_len, und_inputs)
+        rows = self.backbone.gen_patches(torch.cat([pv.to(self.dtype), noisy], 1), self.time_embed(timesteps[:1])[0],
+                                         position_ids[..., und_len:], self.rope, kv)
+        return P.unpatchify(rows[mse_loss_indexes - und_len], shapes, noisy_frames, orig_shapes,
+                            cfg.latent_patch_size, cfg.latent_channel)
+
     # ------------------------------------------------------------------ diffusers-compatible step
     @torch.no_grad()
     def forward(self, input_ids, text_indexes, position_ids, und_len, sequence_length, vision_tokens,
@@ -128,6 +174,14 @@ class Cosmos3Omni:
         dt = self.dtype
         has_sound = sound_tokens is not None and sound_sequence_indexes is not None
         has_action = action_tokens is not None and action_sequence_indexes is not None
+
+        if (getattr(self.backbone, "device_heads", False) and dt == C.BF16 and not has_sound and not has_action
+                and self._one_step_vision(text_indexes, und_len, sequence_length, vision_sequence_indexes,
+                                          vision_timesteps)):
+            preds = self._forward_patches(input_ids, text_indexes, position_ids, und_len, vision_tokens,
+                                          vision_token_shapes, vision_mse_loss_indexes, vision_timesteps,
+                                          vision_noisy_frame_indexes)
+            return self._result(preds, None, None, return_dict)
 
         hidden = torch.zeros((sequence_length, cfg.hidden_size), dtype=dt)
         hidden[text_indexes] = h.embed[input_ids]
@@ -157,21 +211,8 @@ class Cosmos3Omni:
 
         cos, sin = self.rope(position_ids)
 
-        kv = None
-        key = None
-        if self.cache_und:
-            key = self._und_key(input_ids, text_indexes, position_ids, und_len)
-            kv = self._und_cache.get(key)
-        if kv is None:
-            _, kv = self.backbone.und(hidden[:und_len], cos[:und_len], sin[:und_len])
-            self.stats["und_runs"] += 1
-            if key is not None:
-                self._und_cache[key] = kv
-                while len(self._und_cache) > self.und_slots:
-                    self._und_cache.popitem(last=False)
-        else:
-            self._und_cache.move_to_end(key)
-            self.stats["und_hits"] += 1
+        kv = self._und_kv(input_ids, text_indexes, position_ids, und_len,
+                          lambda: (hidden[:und_len], cos[:und_len], sin[:und_len]))
         h_gen = self.backbone.gen(hidden[und_len:], cos[und_len:], sin[und_len:], kv)
         h_gen = C.rmsnorm(h_gen, h.norm_gen, cfg.rms_norm_eps)
 
@@ -193,10 +234,14 @@ class Cosmos3Omni:
             pa = P.domain_linear(rows(action_mse_loss_indexes), h.extra["action_proj_out.fc.weight"],
                                  h.extra["action_proj_out.bias.weight"], dom, cfg.hidden_size, cfg.action_dim)
             preds_action = P.unpack_action(pa, action_token_shapes, action_noisy_frame_indexes, cfg.action_dim)
+        return self._result(preds_vision, preds_sound, preds_action, return_dict)
+
+    @staticmethod
+    def _result(vision, sound, action, return_dict: bool):
         if not return_dict:
-            return preds_vision, preds_sound, preds_action
+            return vision, sound, action
         from types import SimpleNamespace
 
-        return SimpleNamespace(sample=preds_vision, sound=preds_sound, action=preds_action)
+        return SimpleNamespace(sample=vision, sound=sound, action=action)
 
     __call__ = forward
