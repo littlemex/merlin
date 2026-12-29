@@ -56,10 +56,41 @@ class TransformerShim(_model_mixin()):
         return out
 
 
+def skip_blank_encode(pipe) -> None:
+    """Do not VAE-encode the blank clip of a request without visual conditioning.
+
+    ``prepare_latents`` always encodes a clip. Without an image, a video or an action that clip is all zeros, its latents
+    are multiplied by a condition mask that is zero everywhere, and only their shape matters: they are replaced by zeros of
+    that shape. A conditioned request, a black image included, is encoded as before."""
+    prepare, encode = pipe.prepare_latents, pipe._encode_video
+    state = {"blank": False}
+
+    def prepare_latents(*a, **kw):
+        assert not a, "the pipeline passes keywords only"
+        state["blank"] = all(kw.get(k) is None for k in ("image", "video", "action"))
+        try:
+            return prepare(**kw)
+        finally:
+            state["blank"] = False
+
+    def _encode_video(x):
+        if not state["blank"]:
+            return encode(x)
+        c = pipe.vae.config
+        b, _, t, h, w = x.shape
+        st, ss = c.scale_factor_temporal, c.scale_factor_spatial
+        if (t - 1) % st or h % ss or w % ss:
+            return encode(x)  # a size whose latent shape this does not predict
+        return torch.zeros((b, c.z_dim, (t - 1) // st + 1, h // ss, w // ss), dtype=x.dtype, device=x.device)
+
+    pipe.prepare_latents, pipe._encode_video = prepare_latents, _encode_video
+
+
 def build_pipeline(model_path: str, omni):
     from diffusers import Cosmos3OmniPipeline
 
     shim = TransformerShim(omni, model_path)
     pipe = Cosmos3OmniPipeline.from_pretrained(model_path, transformer=shim, torch_dtype=torch.bfloat16,
                                                enable_safety_checker=False)
+    skip_blank_encode(pipe)
     return pipe, shim
