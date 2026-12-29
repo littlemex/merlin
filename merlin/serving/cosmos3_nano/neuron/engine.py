@@ -247,17 +247,16 @@ def split_self_test(comp, dev, rank: int, tp: int, n: int, width: int, ln2, wm, 
         y = y.cpu().reshape(tp, n, width)
         msg += [f"all-gather: block from rank {r} is wrong, {y[r, 0, :4].tolist()} for {want[0, :4].tolist()}"
                 for r in range(tp) for want in [sent(r)] if not torch.equal(y[r], want)]
-    # the norm undoes the scale of x; a small one keeps the bf16 rounding of the residual sum below the MLP's own output
-    x = (torch.randn(n, ln2.shape[0], generator=torch.Generator().manual_seed(rank)) / 64).to(BF16)
+    x = (3 * torch.randn(n, ln2.shape[0], generator=torch.Generator().manual_seed(rank))).to(BF16)
     y = comp(split_mlp)(x.to(dev), ln2, wm)
     err = 0.0
     if y.device.type != "meta":
         xs, y = x[::16].float(), y.cpu()[::16].float()
         w = C.PathW(*[None] * 8, *[t.float() for t in unpack_mlp(wm.cpu())])
         d = C.mlp(C.rmsnorm(xs, ln2.cpu().float(), eps), w)
-        err = float((y - xs - d).norm() / d.norm())
-        if not err < 2e-2:  # of the MLP's own output; NaN fails too
-            msg.append(f"MLP kernel: relative error {err:.3e} (limit 2e-2), {y[0, :4].tolist()} for {(xs + d)[0, :4].tolist()}")
+        err = float((y - d).norm() / d.norm())
+        if not err < 1e-2:  # NaN fails too
+            msg.append(f"MLP kernel: relative error {err:.3e} (limit 1e-2), {y[0, :4].tolist()} for {d[0, :4].tolist()}")
     if msg:
         msg = f"token-split self-test failed on rank {rank} at {n} tokens: " + "; ".join(msg)
         print(msg, flush=True)
@@ -330,10 +329,20 @@ def split_qkv(x, w: SplitW, cos, sin, hd: int, kvw: int, eps: float):
     return q, k, y[:, c + kvw:]
 
 
-def split_mlp(x, ln2, wm):
-    """x + MLP(norm(x)) of the own tokens with the kernel."""
+def split_mlp(x, ln2, wm, *add):
+    """MLP(norm(x)) of the own tokens with the kernel, plus ``add``, summed in FP32 and rounded once."""
     y = _GEN_MLP(x.t().contiguous(), ln2, wm)
-    return (y[0] + y[1]).t().contiguous()
+    s = (y[0].to(torch.float32) + y[1].to(torch.float32)).t()
+    for t in add:
+        s = s + t.to(torch.float32)
+    return s.to(x.dtype).contiguous()
+
+
+def split_finish(x, o, w: SplitW):
+    """``C.finish_layer`` of the own tokens; o [n, nq hd]: their attention outputs. The residual stream is rounded once per layer
+    instead of twice: x + o_proj is rounded only for the MLP's input."""
+    o = o @ w.wo
+    return split_mlp(x + o, w.ln2, w.wm, x, o)
 
 
 def gen_split_body(x, den, cos, sin, und_k, und_v, kmask, qmask, *w, hd: int, eps: float, tp: int):
@@ -345,7 +354,7 @@ def gen_split_body(x, den, cos, sin, und_k, und_v, kmask, qmask, *w, hd: int, ep
     kv = _gather(torch.cat([k, v], 1))
     oT, d = _GEN_ATTN_OWN(q.t().contiguous(), torch.cat([und_k, kv[:, :kvw]], 0).t().contiguous(),
                           torch.cat([und_v, kv[:, kvw:]], 0).contiguous(), kmask, qmask)
-    return split_mlp(x + oT.t() @ w.wo, w.ln2, w.wm), torch.cat([den[1:], d.amax().reshape(1)])
+    return split_finish(x, oT.t(), w), torch.cat([den[1:], d.amax().reshape(1)])
 
 
 def und_all_body(*kv, tp: int):
