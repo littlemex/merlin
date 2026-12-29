@@ -77,7 +77,8 @@ def _transpose(dst, src, eye):
 
 
 def _row_max(qn, qh, kh, bias, eye, nk, f32, bf16):
-    """max over the real keys of q . k (unscaled), per query, the same value on every partition: [128, qn] fp32."""
+    """-max / 128 over the real keys of q . k (unscaled), per query, the same value on every partition: [128, qn] bf16.
+    ones^T @ it is -max, exact: the 128 equal terms carry 8 significant bits each."""
     top = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
     for j in range(nk):
         s = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)
@@ -90,7 +91,7 @@ def _row_max(qn, qh, kh, bias, eye, nk, f32, bf16):
     # Reduce over the partitions. The transposes are bf16: round the maximum to bf16 first; exp(S - max) only needs a
     # value near it (|error| <= 2^-9 relative: 1072 * sqrt(128) / 512 = 24 unscaled, 2.1 in the exponent), and the same
     # value scales every key of the query, so the softmax is unchanged.
-    out = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
+    out = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
     tb = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_copy(dst=tb[:, 0:qn], src=top[:, 0:qn])
     for c in range(0, qn, P):
@@ -102,23 +103,22 @@ def _row_max(qn, qh, kh, bias, eye, nk, f32, bf16):
         nisa.tensor_copy(dst=wide, src=col.ap(pattern=[[1, P], [0, P]]))
         back = nl.ndarray((P, P), dtype=bf16, buffer=nl.psum)
         _transpose(back, wide, eye)
-        nisa.tensor_copy(dst=out[:, c:c + P], src=back)
+        nisa.tensor_scalar(dst=out[:, c:c + P], data=back, op0=nl.multiply, operand0=-1.0 / P)
     return out
 
 
 def _chunk(oT, h, q0, qn, qh, kh, vh, bias, ones, eye, nk, inv_sqrt, vec, gps, f32, bf16):
     """One head, one block of up to 512 queries, all keys."""
     acc = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # o^T (unnormalised) [d, q]
-    rmax = _row_max(qn, qh, kh, bias, eye, nk, f32, bf16)
+    shift = _row_max(qn, qh, kh, bias, eye, nk, f32, bf16)
     sums = [nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf) for _ in range(2)]
     nsum = min(2, nk)
     for j in range(nk):
         s = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)
         nisa.nc_matmul(dst=s[:, 0:qn], stationary=kh[:, j * P:(j + 1) * P], moving=qh[:, 0:qn], accumulate=False)
         e = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
-        d = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=d[:, 0:qn], data1=s[:, 0:qn], data2=rmax[:, 0:qn], op=nl.subtract)
-        nisa.activation(dst=e[:, 0:qn], op=nl.exp, data=d[:, 0:qn], scale=inv_sqrt, bias=bias[:, j:j + 1])
+        nisa.nc_matmul(dst=s[:, 0:qn], stationary=ones, moving=shift[:, 0:qn], accumulate=True)  # s - max, in PSUM
+        nisa.activation(dst=e[:, 0:qn], op=nl.exp, data=s[:, 0:qn], scale=inv_sqrt, bias=bias[:, j:j + 1])
         nisa.nc_matmul(dst=acc[:, 0:qn], stationary=vh[:, j, :], moving=e[:, 0:qn], accumulate=(j > 0))
         w = j % 2
         eng = gps if w else vec
