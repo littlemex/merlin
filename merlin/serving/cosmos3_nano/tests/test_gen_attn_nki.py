@@ -35,16 +35,18 @@ def _run(q, k, v, keep):
 
     N, nq, hd = q.shape
     M, nkv, _ = k.shape
-    bias = torch.where(keep, -G.OFFSET, G.MASKED).float()[:, None]
+    bias = torch.where(keep, 0.0, G.MASKED).float()[:, None]
     fn = wrap_nki(nki.jit(G.gen_attn))[2]
     o = fn(q.permute(1, 2, 0).reshape(nq * hd, N).contiguous(), k.permute(1, 2, 0).reshape(nkv * hd, M).contiguous(),
            v.reshape(M, nkv * hd).contiguous(), bias)
     return o.t()
 
 
+@pytest.mark.parametrize("big", [1.0, 90.0])  # 90: row maxima up to several hundred, as on real activations
 @pytest.mark.parametrize("N,U,Ub,n", [(128, 100, 128, 64), (640, 70, 128, 577), (1024, 128, 128, 1024)])
-def test_matches_attend(N, U, Ub, n):
+def test_matches_attend(N, U, Ub, n, big):
     q, k, v, keep = _inputs(N, U, Ub, n, seed=N)
+    q[: N // 2] *= big
     out = _run(q, k, v, keep).float()
     f32 = C.attend(q.float(), k.float(), v.float(), keep[None])
     b16 = C.attend(q, k, v, keep[None]).float()

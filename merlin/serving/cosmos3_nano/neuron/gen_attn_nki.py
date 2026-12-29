@@ -7,14 +7,15 @@
     qT     [nq * 128, N]   bf16   queries, feature-major (head h = rows h * 128 ..), N a multiple of 128
     kT     [nkv * 128, M]  bf16   keys, feature-major, M a multiple of 128
     v      [M, nkv * 128]  bf16   values
-    kbias  [M, 1]          fp32   -OFFSET for a real key, MASKED for a padded one
+    kbias  [M, 1]          fp32   0 for a real key, MASKED for a padded one
     oT     [nq * 128, N]   bf16
 
-One pass, no running maximum: exp(s - OFFSET) is finite and non-zero for a row whose largest score lies in about
-(OFFSET - 87, OFFSET + 88 - ln M); the scores of this model are bounded by its q / k RMSNorm scales, and the caller
-checks the range on real activations (tests and bench). The key mask is the same per-key bias (partitions are keys in
-the S^T orientation), so padding costs nothing. PE work per 128 keys x 512 queries: K Q^T and V^T E^T, one weight load
-each (orientation of flux3_action's ``_attn_chunk_ot``).
+Two passes over the keys per block of up to 512 queries. Pass 1 finds every query's largest score: S^T = K Q^T has the
+keys on the partitions, so it keeps an elementwise maximum over the key tiles and reduces that one [128, 512] tile over
+the partitions through a transpose. Pass 2 recomputes S^T, takes E = exp(S - max) in BF16 and accumulates V^T E and the
+row sums. The maximum is needed: on real activations the row maxima of this model reach 1072 (T2I 480p), far outside
+what a fixed exp offset covers. The key mask is a per-partition bias, so padding costs nothing. PE work per 128 keys x
+512 queries: three matmuls.
 
 LNC=2: the two programs take the KV heads (each with its nq / nkv query heads); they share no intermediate.
 """
@@ -27,7 +28,6 @@ import nki.language as nl
 P = 128
 HD = 128
 QT = 512  # moving free dimension limit on trn2
-OFFSET = 40.0
 MASKED = -1.0e30
 
 
@@ -64,16 +64,50 @@ def gen_attn(qT, kT, v, kbias):
     return oT
 
 
+def _row_max(qn, qh, kh, bias, nk, f32, bf16):
+    """max over the real keys of q . k (unscaled), per query, the same value on every partition: [128, qn] fp32."""
+    top = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
+    for j in range(nk):
+        s = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)
+        nisa.nc_matmul(dst=s[:, 0:qn], stationary=kh[:, j * P:(j + 1) * P], moving=qh[:, 0:qn])
+        if j == 0:
+            nisa.tensor_scalar(dst=top[:, 0:qn], data=s[:, 0:qn], op0=nl.add, operand0=bias[:, j:j + 1])
+        else:
+            m = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=m[:, 0:qn], data=s[:, 0:qn], op0=nl.add, operand0=bias[:, j:j + 1])
+            nisa.tensor_tensor(dst=top[:, 0:qn], data1=top[:, 0:qn], data2=m[:, 0:qn], op=nl.maximum)
+    # Reduce over the partitions. The transposes are bf16: round the maximum to bf16 first; exp(S - max) only needs a
+    # value near it (|error| <= 2^-9 relative: 1072 * sqrt(128) / 512 = 24 unscaled, 2.1 in the exponent), and the same
+    # value scales every key of the query, so the softmax is unchanged.
+    out = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
+    tb = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=tb[:, 0:qn], src=top[:, 0:qn])
+    for c in range(0, qn, P):
+        t = nl.ndarray((P, P), dtype=bf16, buffer=nl.psum)
+        nisa.nc_transpose(dst=t, data=tb[:, c:c + P], engine=nisa.engine.tensor)
+        col = nl.ndarray((P, 1), dtype=bf16, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=col, op=nl.maximum, data=t, axis=1)
+        wide = nl.ndarray((P, P), dtype=bf16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=wide, src=col.ap(pattern=[[1, P], [0, P]]))
+        back = nl.ndarray((P, P), dtype=bf16, buffer=nl.psum)
+        nisa.nc_transpose(dst=back, data=wide, engine=nisa.engine.tensor)
+        nisa.tensor_copy(dst=out[:, c:c + P], src=back)
+    return out
+
+
 def _chunk(oT, h, q0, qn, qh, kh, vh, bias, ones, nk, inv_sqrt, vec, gps, f32, bf16):
     """One head, one block of up to 512 queries, all keys."""
     acc = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # o^T (unnormalised) [d, q]
+    rmax = _row_max(qn, qh, kh, bias, nk, f32, bf16)
     sums = [nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf) for _ in range(2)]
     nsum = min(2, nk)
     for j in range(nk):
         s = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)
         nisa.nc_matmul(dst=s[:, 0:qn], stationary=kh[:, j * P:(j + 1) * P], moving=qh[:, 0:qn])
         e = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
-        nisa.activation(dst=e[:, 0:qn], op=nl.exp, data=s[:, 0:qn], scale=inv_sqrt, bias=bias[:, j:j + 1])
+        d = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=d[:, 0:qn], data1=s[:, 0:qn], data2=rmax[:, 0:qn], op=nl.subtract)
+        nisa.activation(dst=e[:, 0:qn], op=nl.exp, data=d[:, 0:qn], scale=inv_sqrt, bias=bias[:, j:j + 1])
         nisa.nc_matmul(dst=acc[:, 0:qn], stationary=vh[:, j, :], moving=e[:, 0:qn], accumulate=(j > 0))
         w = j % 2
         eng = gps if w else vec

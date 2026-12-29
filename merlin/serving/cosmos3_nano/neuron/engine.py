@@ -258,9 +258,9 @@ class TPEngine:
             kmask[:U] = True
             kmask[Ub:Ub + N] = True
             if _GEN_ATTN is not None:
-                from .gen_attn_nki import MASKED, OFFSET
+                from .gen_attn_nki import MASKED
 
-                kmask = torch.where(kmask, -OFFSET, MASKED).to(torch.float32)[:, None]
+                kmask = torch.where(kmask, 0.0, MASKED).to(torch.float32)[:, None]
             self.gen_geom[handle] = (N, self._pad(cos, Nb, 1.0).to(self.dev), self._pad(sin, Nb).to(self.dev),
                                      kmask.to(self.dev))
         n0, cd, sd, md = self.gen_geom[handle]
