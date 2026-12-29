@@ -45,9 +45,11 @@ KV_SLOTS = 4  # und K/V sets kept for diffusion (cond + uncond of 2 prompts)
 DEC_GROUP = 12
 # With COSMOS3_GEN_ATTN_NKI=1, gen calls of at most GEN_SMALL padded tokens run GEN_GROUP layers per compiled graph, with
 # the attention kernel if GEN_SMALL_NKI, else with core.attend. Longer calls keep one launch per layer and the kernel.
+# Medians on the device, ms per call at 256p / 480p (cond): core.attend 1 layer per launch 32.4 / 52.6, 12 layers
+# 28.4 / 53.5; kernel 1 layer 36.5 / 48.4, 12 layers 28.4 / 46.4.
 GEN_SMALL = 512
 GEN_GROUP = 12
-GEN_SMALL_NKI = False
+GEN_SMALL_NKI = True
 # NRT queues at most ~63 executions per core: wait on the output of the launch LAG back (never the newest), which
 # bounds the queue without draining it (method from glm5_flash's engine). 12 overflowed in ar_prefill.
 LAG = 4
