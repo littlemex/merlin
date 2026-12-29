@@ -105,6 +105,16 @@ def dec_group_body(x, cos, sin, pos, *flat, hd: int, eps: float, tp: int):
     return x
 
 
+def dec_fp8_group_body(x, cos, sin, pos, *flat, hd: int, eps: float, tp: int):
+    """``dec_group_body`` on FP8 weights. ``flat``: per layer (k_cache, v_cache, 11 PathW tensors, scales [7])."""
+    from ..model import fp8
+
+    for i in range(0, len(flat), 14):
+        x = fp8.dec_layer(x, cos, sin, pos, flat[i], flat[i + 1], C.PathW(*flat[i + 2:i + 13]), flat[i + 13], hd, eps,
+                          _ar if tp > 1 else None)
+    return x
+
+
 def kv_write_body(k_cache, v_cache, k, v):
     """Prefill K/V rows 0..Ub-1 into the decode caches (in place)."""
     idx = torch.arange(k.shape[0], device=k.device)
@@ -146,6 +156,17 @@ class TPEngine:
         t = time.time()
         self.und_w = [self._to_dev(load_path(src, cfg, i, UND, BF16, tp, rank)) for i in range(self.L)]
         self.gen_w = [self._to_dev(load_path(src, cfg, i, GEN, BF16, tp, rank)) for i in range(self.L)]
+        # Reasoner decode on the FP8 checkpoint's und weights (opt-in): COSMOS3_DEC_FP8=<nvidia/Cosmos3-Nano-FP8 dir>.
+        # The prefill keeps the BF16 weights of ``model``.
+        self.dec_fp8 = None
+        if os.environ.get("COSMOS3_DEC_FP8"):
+            from ..model.fp8 import load_path_fp8
+
+            s8 = Source(os.environ["COSMOS3_DEC_FP8"])
+            self.dec_fp8 = []
+            for i in range(self.L):
+                w8, sc = load_path_fp8(s8, cfg, i, UND, tp, rank)
+                self.dec_fp8.append((*self._to_dev(w8), sc.to(self.dev)))
         vs = cfg.vocab_size // tp
         self.lm = src.get_slice("lm_head.weight", 0, rank * vs, (rank + 1) * vs).t().to(BF16).contiguous().to(self.dev)
         self.norm_und = src.get("norm.weight").to(BF16).to(self.dev)
@@ -162,6 +183,7 @@ class TPEngine:
         self.gen_g = comp(partial(gen_body, **kw, q_chunk=Q_CHUNK))
         self.dec_g = comp(partial(dec_body, **kw))
         self.dec_grp_g = comp(partial(dec_group_body, **kw))
+        self.dec_fp8_g = comp(partial(dec_fp8_group_body, **kw))
         self.kvw_g = comp(kv_write_body)
         self.head_g = comp(partial(head_body, eps=cfg.rms_norm_eps, tp=tp))
         self.und_kv: OrderedDict[str, tuple] = OrderedDict()  # handle -> (per-layer [(k, v)], U, Ub)
@@ -249,7 +271,11 @@ class TPEngine:
         cd, sd = cos.to(self.dev), sin.to(self.dev)
         pd = torch.tensor([pos], dtype=torch.int64).to(self.dev)
         G = self.dec_group
-        if G > 1 and self.L % G == 0:
+        if self.dec_fp8 is not None:
+            for g in range(0, self.L, G):
+                flat = [t for i in range(g, min(g + G, self.L)) for t in (*self.ar["kv"][i], *self.dec_fp8[i])]
+                xd = self._throttle(self.dec_fp8_g(xd, cd, sd, pd, *flat))
+        elif G > 1 and self.L % G == 0:
             for g in range(0, self.L, G):
                 flat = [t for i in range(g, g + G) for t in (*self.ar["kv"][i], *self.und_w[i])]
                 xd = self._throttle(self.dec_grp_g(xd, cd, sd, pd, *flat))
