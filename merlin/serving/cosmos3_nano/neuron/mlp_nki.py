@@ -34,6 +34,13 @@ def pack_mlp(wg, wu, wd):
     return torch.cat([a, b, wd], 1).contiguous()
 
 
+def unpack_mlp(wm):
+    """(wg, wu, wd) of ``pack_mlp``."""
+    F, H = wm.shape[0], wm.shape[1] // 3
+    wg, wu = (wm[:, i * H:(i + 1) * H].reshape(F // 128, 128, H // 128, 128).permute(2, 1, 0, 3).reshape(H, F) for i in (0, 1))
+    return wg, wu, wm[:, 2 * H:]
+
+
 def mlp(xT, ln2, wm):
     P, TW, GR, EPS_ = 128, 512, 2, 1e-6  # GR: feature blocks per PSUM accumulation of the down product
     f32, bf16 = nl.float32, nl.bfloat16
@@ -84,17 +91,17 @@ def mlp(xT, ln2, wm):
                 nisa.nc_matmul(dst=y, stationary=w[:, i, h * P:(h + 1) * P], moving=acts[i], accumulate=(i > 0))
             nisa.tensor_tensor(dst=acc[:, h, :], data1=acc[:, h, :], data2=y, op=nl.add)
 
-    def _pass(t0, n):
+    def _pass(half, t0, n):
         x = nl.ndarray((P, nh, n), dtype=bf16, buffer=nl.sbuf)
         nisa.dma_copy(dst=x, src=xT.ap(pattern=[[N, P], [P * N, nh], [1, n]], offset=t0))
         acc = nl.ndarray((P, nh, n), dtype=f32, buffer=nl.sbuf)
         for h in range(nh):
             nisa.tensor_copy(dst=acc[:, h, :], src=x[:, h, :])
         hT = _norm(acc, n)
-        if pid:
+        if half:
             nisa.memset(dst=acc, value=0.0)
         prev = None
-        for f0 in range(pid * nf // nprog, (pid + 1) * nf // nprog, GR):
+        for f0 in range(half * nf // 2, (half + 1) * nf // 2, GR):
             w = _load_down(f0)
             acts = [_act(hT, f0 + i, n) for i in range(GR)]
             if prev is not None:
@@ -104,19 +111,20 @@ def mlp(xT, ln2, wm):
         for h in range(nh):
             out = nl.ndarray((P, n), dtype=bf16, buffer=nl.sbuf)
             nisa.tensor_copy(dst=out, src=acc[:, h, :])
-            nisa.dma_copy(dst=yT[pid, h * P:(h + 1) * P, t0:t0 + n], src=out)
+            nisa.dma_copy(dst=yT[half, h * P:(h + 1) * P, t0:t0 + n], src=out)
 
     H, N = xT.shape
     F = wm.shape[0]
     nh, nf = H // P, F // P
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     pid = nl.program_id(0) if nl.program_ndim() else 0
-    assert nprog == 2 and H % P == 0 and F % (2 * GR * P) == 0 and tuple(wm.shape) == (F, 3 * H), wm.shape
+    assert nprog <= 2 and H % P == 0 and F % (2 * GR * P) == 0 and tuple(wm.shape) == (F, 3 * H), wm.shape
     yT = nl.ndarray((2, H, N), dtype=bf16, buffer=nl.shared_hbm)
     ln = nl.ndarray((P, nh), dtype=bf16, buffer=nl.sbuf)
     nisa.dma_copy(dst=ln, src=ln2.ap(pattern=[[1, P], [P, nh]], offset=0))
     ones = nl.ndarray((P, P), dtype=f32, buffer=nl.sbuf)
     nisa.memset(dst=ones, value=1.0)
-    for t0 in range(0, N, TW):
-        _pass(t0, min(TW, N - t0))
+    for half in ((pid,) if nprog == 2 else (0, 1)):
+        for t0 in range(0, N, TW):
+            _pass(half, t0, min(TW, N - t0))
     return yT

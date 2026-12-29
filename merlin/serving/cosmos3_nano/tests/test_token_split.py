@@ -1,0 +1,97 @@
+"""The token-split gen layer: its parts against ``core`` with the ranks emulated on the CPU, and its MLP kernel in the NKI simulator."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from merlin.serving.cosmos3_nano.model import core as C  # noqa: E402
+from merlin.serving.cosmos3_nano.neuron import engine as E  # noqa: E402
+from merlin.serving.cosmos3_nano.neuron.mlp_nki import pack_mlp, unpack_mlp  # noqa: E402
+
+BF16 = torch.bfloat16
+H, F, TP, HD, NQ, NKV = 256, 1024, 4, 32, 8, 4  # NQ, NKV: heads over all ranks
+sim = pytest.mark.skipif(os.environ.get("NKI_SIMULATOR") != "1", reason="needs NKI_SIMULATOR=1")
+
+
+def _weights(dtype=torch.float32):
+    g = torch.Generator().manual_seed(0)
+    r = lambda *s: (torch.randn(*s, generator=g) * 0.05).to(dtype)  # noqa: E731
+    return C.PathW(r(H) + 1, r(H, NQ * HD), r(H, NKV * HD), r(H, NKV * HD), r(HD) + 1, r(HD) + 1, r(NQ * HD, H), r(H) + 1,
+                   r(H, F), r(H, F), r(F, H))
+
+
+def _shard(w, r):
+    col = lambda t: t.chunk(TP, 1)[r]  # noqa: E731
+    return w._replace(wq=col(w.wq), wk=col(w.wk), wv=col(w.wv), wo=w.wo.chunk(TP, 0)[r], wg=col(w.wg), wu=col(w.wu),
+                      wd=w.wd.chunk(TP, 0)[r])
+
+
+def test_pack_mlp():
+    w = _weights()
+    wm = pack_mlp(w.wg, w.wu, w.wd)
+    assert all(torch.equal(a, b) for a, b in zip(unpack_mlp(wm), (w.wg, w.wu, w.wd)))
+    # row 128 f + p, column 128 k + j of the gate part = wg[128 k + p, 128 f + j]
+    assert wm[128 * 3 + 5, 128 + 7] == w.wg[128 + 5, 128 * 3 + 7]
+
+
+def test_four_ranks_give_the_unsplit_layer(monkeypatch):
+    w, N = _weights(), 64
+    n, g = N // TP, torch.Generator().manual_seed(1)
+    x, o = torch.randn(N, H, generator=g), torch.randn(N, NQ * HD, generator=g)
+    ang = torch.rand(N, HD // 2, generator=g).repeat(1, 2)
+    cos, sin = ang.cos(), ang.sin()
+    sw = E.SplitW.of([_shard(w, r) for r in range(TP)])
+    exchange = lambda sent: [torch.stack([s[r] for s in sent]) for r in range(TP)]  # noqa: E731  the all-to-all
+    got = exchange([E.split_send(p, sw, TP, 1e-6) for p in x.chunk(TP)])
+    for r in range(TP):
+        want = C.project_qkv(x, _shard(w, r), cos, sin, HD, 1e-6)
+        assert all(torch.allclose(a, b, atol=1e-5) for a, b in zip(E.split_recv(got[r], sw, cos, sin, HD, NKV // TP, 1e-6), want))
+    back = exchange([o.chunk(TP, 1)[r].reshape(TP, n, -1) for r in range(TP)])
+
+    def mlp(xT, ln2, wm):  # the kernel's contract
+        h = xT.t()
+        return torch.stack([xT, C.mlp(C.rmsnorm(h, ln2, 1e-6), C.PathW(*[None] * 8, *unpack_mlp(wm))).t()])
+
+    monkeypatch.setattr(E, "_GEN_MLP", mlp)
+    y = torch.cat([E.split_mlp(E.split_o_proj(p, b, sw), sw.ln2, sw.wm) for p, b in zip(x.chunk(TP), back)])
+    assert torch.allclose(y, C.finish_layer(x, o, w, 1e-6, None), atol=1e-4)
+
+
+def _kernel():
+    nki = pytest.importorskip("nki")
+    hop = pytest.importorskip("libtorch_neuronx_lite.nki.nki_hop")
+    from merlin.serving.cosmos3_nano.neuron import mlp_nki
+
+    return hop.wrap_nki(nki.jit(mlp_nki.mlp))[2]
+
+
+@sim
+@pytest.mark.parametrize("n", [64, 512, 832])
+def test_mlp_kernel(n, monkeypatch):
+    w = _weights(BF16)
+    x = (3 * torch.randn(n, H, generator=torch.Generator().manual_seed(n))).to(BF16)
+    monkeypatch.setattr(E, "_GEN_MLP", _kernel())
+    y = E.split_mlp(x, w.ln2, pack_mlp(w.wg, w.wu, w.wd)).float()
+    d = C.mlp(C.rmsnorm(x.float(), w.ln2.float(), 1e-6), C.PathW(*[t.float() for t in w]))
+    assert float((y - x.float() - d).norm() / d.norm()) < 2e-2
+
+
+@sim
+def test_self_test(monkeypatch):
+    w = _weights(BF16)
+    fn, wm = _kernel(), pack_mlp(w.wg, w.wu, w.wd)
+    monkeypatch.setattr(E, "_a2a", lambda t: t)  # one rank
+    run = lambda: E.split_self_test(lambda f: f, torch.device("cpu"), 0, 1, 256, (64,), w.ln2, wm, 1e-6)  # noqa: E731
+    monkeypatch.setattr(E, "_GEN_MLP", fn)
+    assert run() < 2e-2
+    monkeypatch.setattr(E, "_GEN_MLP", lambda *a: fn(*a) * 1.05)
+    with pytest.raises(RuntimeError, match="MLP kernel"):
+        run()
+    monkeypatch.setattr(E, "_GEN_MLP", fn)
+    monkeypatch.setattr(E, "_a2a", lambda t: t.flip(1))
+    with pytest.raises(RuntimeError, match="all-to-all"):
+        run()
