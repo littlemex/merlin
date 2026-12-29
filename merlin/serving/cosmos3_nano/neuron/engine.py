@@ -106,6 +106,12 @@ def _ar_native(t):
     return fc.all_reduce(t, "sum", dist.group.WORLD)
 
 
+def gen_ar(nb: int, nki: bool):
+    """The all-reduce of a gen layer padded to ``nb`` tokens: BF16 on the kernel path above GEN_SMALL tokens, else FP32
+    (COSMOS3_GEN_AR_BF16=1: BF16 at every size and on both attention paths)."""
+    return _ar_native if GEN_AR_BF16 or (nki and nb > GEN_SMALL) else _ar
+
+
 # ----------------------------------------------------------------------------------------- graph bodies
 # Module-level pure functions: dynamo caches one graph per input-shape signature.
 
@@ -118,7 +124,7 @@ def und_body(x, cos, sin, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: i
 def gen_body(x, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int, eps: float,
              tp: int, q_chunk: int, nki: bool = False):
     w = C.PathW(ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd)
-    ar = None if tp == 1 else (_ar_native if GEN_AR_BF16 else _ar)
+    ar = None if tp == 1 else gen_ar(x.shape[0], nki)
     if nki:
         return gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar)
     return C.gen_layer(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar=ar, q_chunk=q_chunk)
