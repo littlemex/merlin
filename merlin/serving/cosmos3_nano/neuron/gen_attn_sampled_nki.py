@@ -11,11 +11,12 @@ maximum over all prompt keys and every STRIDE-th generated key) + MARGIN, in uni
 - The sampled maximum maps to e^-MARGIN. Terms below about e^-87 flush to 0: relative to the row's largest at most
   e^-(87 - MARGIN) each, before the bf16 rounding of c (up to 2.8 at a maximum of 1227).
 - A row whose true maximum is far above the sampled one has a huge row sum. The result is good while the sum is at most 1e30:
-  a gap of about 69 + MARGIN - log(M) = 125. **The caller must compare den with that limit and compute the call again with the
-  exact kernel if any rank exceeds it** (engine.py does). Below it nothing has overflowed: every term is at most the row
+  a gap of about 69 + MARGIN - log(M) = 125. **The caller must compare den with that limit and compute the call again
+  with the exact kernel if any rank exceeds it** (engine.py does). Below it nothing has overflowed: every term is at most the row
   sum, and |V^T E| <= max |v| * row sum. An exp that saturates in bf16 instead of giving inf is above the limit too.
 
 The largest gap over all layers, heads and queries of a real 480p x 93-frame call is 51.8 at stride 32.
+On the device, one launch at N, M = 9472, 9600 takes 5.2 ms against 8.1 ms of the exact kernel.
 
 PE work per 128 keys x 512 queries: three matmuls instead of five (scores, V^T E, row sums), plus the sample; the
 subtraction is a vector engine pass. The sampling of the next block is spread over the key loop of the current one.
