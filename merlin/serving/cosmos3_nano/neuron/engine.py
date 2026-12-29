@@ -137,7 +137,7 @@ def gen_ar(nb: int, nki: bool):
     The BF16 sum is lossier. Measured on the two captured 93-frame calls (9472 tokens, 36 layers), FP32 -> BF16: relative
     L2 error against the FP32 CPU reference 0.01365 -> 0.01384 and 0.01417 -> 0.01438 (+1.5%), output moved by up to 0.0089,
     ranks bit-identical, 80 to 86 ms less of ~1010 ms per call."""
-    return _ar_native if GEN_AR_BF16 or (nki and nb > GEN_SMALL) else _ar
+    return _ar_native if GEN_AR_BF16 else _ar  # ablation: FP32 on the kernel path too
 
 
 # ----------------------------------------------------------------------------------------- graph bodies
