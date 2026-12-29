@@ -210,8 +210,10 @@ def out_body(h, norm_w, w, b, *, eps: float):
     return y.to(b.dtype) + b
 
 
-# Largest relative L2 distance of a head graph from the host math on the first call of each padded length.
-HEAD_TOL = 5e-3
+# Largest relative L2 distance of a head graph from the host math on the first call of each padded length. The BF16 host
+# math is itself 2.3e-3 (proj_in) and 3.4e-3 (norm + proj_out) from the unrounded result, so two correct roundings can
+# differ by about 5e-3; the device measured 2.6e-3 and 2.9e-3 to 3.8e-3.
+HEAD_TOL = 1e-2
 
 
 class TPEngine:
