@@ -1,7 +1,7 @@
 """On the device (TP=4): the parts of a gen layer whose tokens are split over the ranks everywhere but in the attention
 kernel (two all-to-alls), against today's parts (two all-reduces). Real weights of one layer, 93-frame shapes. Not a pytest file.
 
-    COSMOS3_GEN_ATTN_NKI=1 COSMOS3_GEN_AR_BF16=1 python -m merlin.serving.cosmos3_nano.tests.device_token_split MODEL PORT [EVAL_DIR [shapes]]
+    COSMOS3_GEN_ATTN_NKI=1 COSMOS3_GEN_AR_BF16=1 python -m merlin.serving.cosmos3_nano.tests.device_token_split MODEL PORT [EVAL_DIR [shapes | kernel]]
 """
 
 import statistics
@@ -126,7 +126,7 @@ def _main(rank, world, a):
         "finish_4": (lambda oT, *y: finish_4(back(oT), *y), [oT, x_own, mine.ln2, *four("wo", "wg", "wu", "wd")]),
         "finish_full": (lambda oT, *y: finish_full(back(oT), *y), [oT, x_own, mine.ln2, F["wo"], F["wg"], F["wu"], F["wd"]]),
     }
-    if a[3]:
+    if a[3] == "shapes":
         # matmul shapes: h [n, 4096], weights as four shards / one matrix, stored [in, out] or [out, in] ("T")
         T = {f: [d(getattr(w, f).t()) for w in host] for f in ("wo", "wg", "wu", "wd")}
         TF = {f: d(full[f].t()) for f in ("wo", "wg", "wu", "wd")}
@@ -174,6 +174,45 @@ def _main(rank, world, a):
             "finish_4b": (fin(mlp_4, bsum), [oT, x_own, mine.ln2, *four("wo", "wg", "wu", "wd")]),
             "finish_T": (fin(mlp_t, bsum), [oT, x_own, mine.ln2, *four("wo"), *s4("wg", "wu"), *four("wd")]),
             "finish_TT": (fin(mlp_tt, bsum), [oT, x_own, mine.ln2, *four("wo"), *s4("wg", "wu", "wd")]),
+        }
+    if a[3] == "kernel":
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from ..neuron import mlp_nki
+
+        mlp_k = wrap_nki(nki.jit(mlp_nki.mlp))[2]
+        wm = d(mlp_nki.pack_mlp(full["wg"], full["wu"], full["wd"]))
+        pack = [torch.cat([w.wq, w.wk, w.wv], 1) for w in host]
+        P4, PF = [d(t) for t in pack], d(torch.cat(pack, 1))
+
+        def recv(y, cos, sin, uk, uv, qn, kn):
+            y = a2a(y).reshape(N, -1)
+            return major(*rope(y[:, :1024], y[:, 1024:1280], y[:, 1280:], cos, sin, qn, kn), uk, uv)
+
+        def front_p4(x, cos, sin, uk, uv, ln1, qn, kn, *w):
+            h = norm(x, ln1)
+            return recv(torch.stack([h @ t for t in w]), cos, sin, uk, uv, qn, kn)
+
+        def front_pf(x, cos, sin, uk, uv, ln1, qn, kn, w):
+            return recv((norm(x, ln1) @ w).reshape(n, 4, -1).permute(1, 0, 2), cos, sin, uk, uv, qn, kn)
+
+        def mlp_part(x, ln2, wm):
+            y = mlp_k(x.t().contiguous(), ln2, wm)
+            return (y[0] + y[1]).t().contiguous()
+
+        def o_part(oT, x, wo):
+            return x + back(oT).permute(1, 0, 2).reshape(n, -1) @ wo
+
+        cases = {
+            "front_now": (front_now, [x_all, *geo, *mine]),
+            "front_p4": (front_p4, [x_own, *geo, mine.ln1, mine.qn, mine.kn, *P4]),
+            "front_pfull": (front_pf, [x_own, *geo, mine.ln1, mine.qn, mine.kn, PF]),
+            "kernel": (lambda *y: mlp_k(*y), [d(X[own].t()), mine.ln2, wm]),
+            "mlp_part": (mlp_part, [x_own, mine.ln2, wm]),
+            "o_part": (o_part, [oT, x_own, F["wo"]]),
+            "finish_now": (lambda *y: finish_now(E._ar_native, *y), [x_all, oT, *mine]),
+            "finish_k": (lambda oT, x, wo, ln2, wm: mlp_part(o_part(oT, x, wo), ln2, wm), [oT, x_own, F["wo"], mine.ln2, wm]),
         }
     fail = []
 
@@ -242,4 +281,4 @@ if __name__ == "__main__":
     from ..neuron.launch import spawn
 
     argv = sys.argv[1:]
-    sys.exit(spawn(_main, [0, 1, 2, 3], int(argv[1]), [argv[0], None, argv[2] if len(argv) > 2 else "", len(argv) > 3]))
+    sys.exit(spawn(_main, [0, 1, 2, 3], int(argv[1]), [argv[0], None, argv[2] if len(argv) > 2 else "", argv[3] if len(argv) > 3 else ""]))
