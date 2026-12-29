@@ -146,6 +146,8 @@ class Cosmos3Omni:
                          timesteps, noisy_frames) -> list[torch.Tensor]:
         """``forward`` for ``_one_step_vision`` calls: the host carries patches, the backbone the hidden states."""
         cfg = self.cfg
+        # A smaller index would wrap to a wrong row; one past the end raises at the indexing below.
+        assert int(mse_loss_indexes.min()) >= und_len if mse_loss_indexes.numel() else True
         pv, orig_shapes = P.patchify(tokens, cfg.latent_patch_size, cfg.latent_channel)
         noisy = torch.zeros(pv.shape[0], 1, dtype=self.dtype)
         noisy[P.noisy_token_index(noisy_frames, shapes)] = 1

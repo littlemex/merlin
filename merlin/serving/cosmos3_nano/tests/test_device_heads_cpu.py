@@ -123,6 +123,21 @@ def test_mixed_timesteps_keep_the_host_heads():
     assert len(dn.gens[0][0]) == 4
 
 
+@pytest.mark.parametrize("device_heads", [True, False])
+def test_prediction_indexes_outside_the_gen_part_raise(device_heads):
+    """Same errors with the heads on the device and on the host; the last text index must not wrap to a gen row."""
+    cfg, m, drv = _model(device_heads)
+    kw = _inputs(cfg, sound=0, action=0)
+    good = kw["vision_mse_loss_indexes"]
+    for bad, err in ((kw["und_len"] - 1, AssertionError), (kw["sequence_length"], IndexError)):
+        idx = good.clone()
+        idx[0] = bad
+        with pytest.raises(err):
+            m(**dict(kw, vision_mse_loss_indexes=idx))
+    m(**kw)
+    assert all((len(args) == 5) == device_heads for args, _ in drv.gens)  # the path under test ran
+
+
 def test_head_check_stops_on_a_mismatch():
     cfg = Cosmos3Config.tiny()
     e = _engine(cfg, Source(_rand_sd(cfg, 3)))
