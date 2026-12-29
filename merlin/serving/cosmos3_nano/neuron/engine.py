@@ -340,7 +340,8 @@ class TPEngine:
         """Gen tower over the gen tokens (host tensors) against the und K/V of ``handle``. -> h [N, H] (host,
         before the final norm). ``cos`` / ``sin`` None: reuse the tables of this handle's previous call.
         With ``t_emb`` [H], ``x`` is the vision rows [N, C + 1] = (patch, 1 for a noisy token) instead of hidden states:
-        proj_in, the final norm and proj_out also run on the device, and the prediction rows are left in ``self.pred``."""
+        proj_in, the final norm and proj_out also run on the device, and the prediction rows are left in ``self.pred``.
+        h is then a device tensor, on every rank: only rank 0 reads anything back, and only the prediction rows."""
         kv, U, Ub = self.und_kv[handle]
         self.und_kv.move_to_end(handle)
         N = x.shape[0]
@@ -377,7 +378,7 @@ class TPEngine:
         if t_emb is not None:
             self.pred = self._throttle(self.out_g(xd, *self.out_dev))
             self._check("proj_out", self.pred, self._out_host, xd)
-            return xd.cpu()[:N]
+            return xd[:N]
         return xd.cpu()[:N]
 
     # -------------------------------------------------------------------------------- AR (Reasoner) path
