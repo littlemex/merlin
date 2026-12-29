@@ -19,6 +19,7 @@ denoising step's gen pass reads them, so the und tower runs once per prompt inst
 
 from __future__ import annotations
 
+import os
 from collections import OrderedDict, deque
 
 import torch
@@ -61,10 +62,21 @@ def bucket(n: int, buckets, align: int = 0, max_len: int = 0) -> int:
     raise ValueError(f"length {n} exceeds the largest bucket {max(buckets[-1], max_len)}")
 
 
+# dtype of the gen pathway's two per-layer all-reduces. FP32 sums the four partial products exactly and rounds once;
+# BF16 halves the bytes and rounds at every ring hop. Opt-in until its accuracy is accepted.
+GEN_AR_BF16 = os.environ.get("COSMOS3_GEN_AR_BF16", "0") == "1"
+
+
 def _ar(t):
     import torch.distributed._functional_collectives as fc
 
     return fc.all_reduce(t.to(torch.float32), "sum", dist.group.WORLD).to(t.dtype)
+
+
+def _ar_native(t):
+    import torch.distributed._functional_collectives as fc
+
+    return fc.all_reduce(t, "sum", dist.group.WORLD)
 
 
 # ----------------------------------------------------------------------------------------- graph bodies
@@ -79,7 +91,8 @@ def und_body(x, cos, sin, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: i
 def gen_body(x, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int, eps: float,
              tp: int, q_chunk: int):
     w = C.PathW(ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd)
-    return C.gen_layer(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar=_ar if tp > 1 else None, q_chunk=q_chunk)
+    ar = None if tp == 1 else (_ar_native if GEN_AR_BF16 else _ar)
+    return C.gen_layer(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar=ar, q_chunk=q_chunk)
 
 
 def dec_body(x, cos, sin, pos, k_cache, v_cache, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int,
@@ -165,6 +178,7 @@ class TPEngine:
         self.kvw_g = comp(kv_write_body)
         self.head_g = comp(partial(head_body, eps=cfg.rms_norm_eps, tp=tp))
         self.und_kv: OrderedDict[str, tuple] = OrderedDict()  # handle -> (per-layer [(k, v)], U, Ub)
+        self.gen_geom: dict[str, tuple] = {}  # handle -> (N, cos, sin, key mask) on the device
         self.ar = None  # AR decode state
         self.row0 = torch.zeros(1, dtype=torch.int64).to(self.dev)
         self._pend: deque = deque()
@@ -199,22 +213,25 @@ class TPEngine:
         self.und_kv[handle] = (kv, U, Ub)
         self.und_kv.move_to_end(handle)
         while len(self.und_kv) > KV_SLOTS:
-            self.und_kv.popitem(last=False)
+            self.gen_geom.pop(self.und_kv.popitem(last=False)[0], None)
         return xd
 
-    def gen(self, handle: str, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def gen(self, handle: str, x: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None) -> torch.Tensor:
         """Gen tower over the gen tokens (host tensors) against the und K/V of ``handle``. -> h [N, H] (host,
-        before the final norm)."""
+        before the final norm). ``cos`` / ``sin`` None: reuse the tables of this handle's previous call."""
         kv, U, Ub = self.und_kv[handle]
         self.und_kv.move_to_end(handle)
         N = x.shape[0]
         Nb = bucket(N, GEN_BUCKETS, GEN_ALIGN, GEN_MAX)
-        kmask = torch.zeros(Ub + Nb, dtype=torch.bool)
-        kmask[:U] = True
-        kmask[Ub:Ub + N] = True
+        if cos is not None:
+            kmask = torch.zeros(Ub + Nb, dtype=torch.bool)
+            kmask[:U] = True
+            kmask[Ub:Ub + N] = True
+            self.gen_geom[handle] = (N, self._pad(cos, Nb, 1.0).to(self.dev), self._pad(sin, Nb).to(self.dev),
+                                     kmask.to(self.dev))
+        n0, cd, sd, md = self.gen_geom[handle]
+        assert n0 == N, (n0, N)
         xd = self._pad(x.to(BF16), Nb).to(self.dev)
-        cd, sd = self._pad(cos, Nb, 1.0).to(self.dev), self._pad(sin, Nb).to(self.dev)
-        md = kmask.to(self.dev)
         for w, (k, v) in zip(self.gen_w, kv):
             xd = self._throttle(self.gen_g(xd, cd, sd, k, v, md, *w))
         return xd.cpu()[:N]
