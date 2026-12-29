@@ -5,6 +5,7 @@ for both the und and the gen pathway: ~7 GiB BF16) and the same compiled graphs:
 
   und_g   (x [Ub, H], cos, sin, PathW)                      -> x, k, v      causal und layer (prefill)
   gen_g   (x [Nb, H], cos, sin, und_k, und_v, kmask, PathW) -> x            gen layer over [und ; gen] keys
+  gen_grp (x, cos, sin, kmask, *(und_k, und_v, PathW) per layer) -> x        GEN_GROUP gen layers, small calls (opt-in)
   dec_g   (x [1, H], cos, sin, pos, k_cache, v_cache, PathW)-> x            und layer, one token, KV cache in place
   head_g  (h [1, H], norm, lm_head shard)                   -> logits [V]   vocab-split head + all-gather
 
@@ -42,6 +43,13 @@ CTX_BUCKETS = (512, 1024, 2048, 4096)  # Reasoner KV cache lengths
 KV_SLOTS = 4  # und K/V sets kept for diffusion (cond + uncond of 2 prompts)
 # decode layers per compiled graph (C=1 decode p50: 1 -> 15.8 ms/token, 6 -> 12.5, 12 -> 11.5, 36 -> 11.7)
 DEC_GROUP = 12
+# With COSMOS3_GEN_ATTN_NKI=1, gen calls of at most GEN_SMALL padded tokens run GEN_GROUP layers per compiled graph, with
+# the attention kernel if GEN_SMALL_NKI, else with core.attend. Longer calls keep one launch per layer and the kernel.
+# Medians on the device, ms per call at 256p / 480p (cond): core.attend 1 layer per launch 32.4 / 52.6, 12 layers
+# 28.4 / 53.5; kernel 1 layer 36.5 / 48.4, 12 layers 28.4 / 46.4.
+GEN_SMALL = 512
+GEN_GROUP = 12
+GEN_SMALL_NKI = True
 # NRT queues at most ~63 executions per core: wait on the output of the launch LAG back (never the newest), which
 # bounds the queue without draining it (method from glm5_flash's engine). 12 overflowed in ar_prefill.
 LAG = 4
@@ -106,12 +114,28 @@ def und_body(x, cos, sin, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: i
 
 
 def gen_body(x, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int, eps: float,
-             tp: int, q_chunk: int):
+             tp: int, q_chunk: int, nki: bool = False):
     w = C.PathW(ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd)
     ar = None if tp == 1 else (_ar_native if GEN_AR_BF16 else _ar)
-    if _GEN_ATTN is not None:
+    if nki:
         return gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar)
     return C.gen_layer(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar=ar, q_chunk=q_chunk)
+
+
+def gen_group_body(x, cos, sin, kmask, *flat, hd: int, eps: float, tp: int, q_chunk: int, nki: bool = False):
+    """Consecutive gen layers in one graph (one launch). ``flat``: per layer (und_k, und_v, 11 PathW tensors). Each
+    layer consumes its all-reduce outputs before the next collective (TRN2_PITFALLS #1)."""
+    for i in range(0, len(flat), 13):
+        x = gen_body(x, cos, sin, flat[i], flat[i + 1], kmask, *flat[i + 2:i + 13], hd=hd, eps=eps, tp=tp,
+                     q_chunk=q_chunk, nki=nki)
+    return x
+
+
+def gen_plan(nb: int, layers: int, nki: bool, small_nki: bool = GEN_SMALL_NKI, group: int = GEN_GROUP):
+    """(attention kernel?, layers per launch) of a gen call padded to ``nb`` tokens. ``nki``: the opt-in flag."""
+    if not nki or nb > GEN_SMALL:
+        return nki, 1
+    return small_nki, group if layers % group == 0 else 1
 
 
 def gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar):
@@ -202,7 +226,10 @@ class TPEngine:
         comp = partial(torch.compile, backend=register(), fullgraph=True, dynamic=False)
         kw = dict(hd=cfg.head_dim, eps=cfg.rms_norm_eps, tp=tp)
         self.und_g = comp(partial(und_body, **kw))
-        self.gen_g = comp(partial(gen_body, **kw, q_chunk=Q_CHUNK))
+        # one compiled function per attention path (False: core.attend, True: the kernel)
+        self.gen_gs = {n: comp(partial(gen_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
+        self.gen_grp_gs = {n: comp(partial(gen_group_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
+        self.gen_small = (GEN_SMALL_NKI, GEN_GROUP)
         self.dec_g = comp(partial(dec_body, **kw))
         self.dec_grp_g = comp(partial(dec_group_body, **kw))
         self.kvw_g = comp(kv_write_body)
@@ -253,11 +280,12 @@ class TPEngine:
         self.und_kv.move_to_end(handle)
         N = x.shape[0]
         Nb = bucket(N, GEN_BUCKETS, GEN_ALIGN, GEN_MAX)
+        nki, G = gen_plan(Nb, self.L, _GEN_ATTN is not None, *self.gen_small)
         if cos is not None:
             kmask = torch.zeros(Ub + Nb, dtype=torch.bool)
             kmask[:U] = True
             kmask[Ub:Ub + N] = True
-            if _GEN_ATTN is not None:
+            if nki:
                 from .gen_attn_nki import MASKED
 
                 kmask = torch.where(kmask, 0.0, MASKED).to(torch.float32)[:, None]
@@ -266,8 +294,14 @@ class TPEngine:
         n0, cd, sd, md = self.gen_geom[handle]
         assert n0 == N, (n0, N)
         xd = self._pad(x.to(BF16), Nb).to(self.dev)
-        for w, (k, v) in zip(self.gen_w, kv):
-            xd = self._throttle(self.gen_g(xd, cd, sd, k, v, md, *w))
+        if G > 1:
+            for g in range(0, self.L, G):
+                flat = [t for i in range(g, g + G) for t in (*kv[i], *self.gen_w[i])]
+                xd = self._throttle(self.gen_grp_gs[nki](xd, cd, sd, md, *flat))
+        else:
+            gen_g = self.gen_gs[nki]
+            for w, (k, v) in zip(self.gen_w, kv):
+                xd = self._throttle(gen_g(xd, cd, sd, k, v, md, *w))
         return xd.cpu()[:N]
 
     # -------------------------------------------------------------------------------- AR (Reasoner) path
