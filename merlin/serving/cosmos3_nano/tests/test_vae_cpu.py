@@ -160,10 +160,12 @@ def test_compiler_arguments_reach_only_tested_graphs_without_the_kernel(monkeypa
     assert seen[5:] == [["-O3"] if compiled and not kernel else None, None]  # once: later calls run the compiled graph
 
 
-def test_no_compiler_arguments_for_a_shape_of_the_kernel():
-    from merlin.serving.cosmos3_nano.neuron.vae import CC_ARGS
-
-    assert not {shape for _, shape in CC_ARGS} & WanDecoder.fused
+def test_no_compiler_arguments_for_a_stage_with_the_kernel():
+    (t, h, w), = WanDecoder.fused
+    for kernel, want in ((None, ["-O3"]), (object(), None)):
+        d = WanDecoder(_vae(True), compile_fn=lambda f: f, world=4, kernel=kernel)
+        d.strips.on = d.full = True
+        assert d._args(4, torch.empty(1, 8, t, h, w, device="meta")) == want
 
 
 def _fused_rank(rank, world, init, out):

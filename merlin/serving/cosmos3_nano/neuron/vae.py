@@ -20,6 +20,7 @@ graphs: a rank's place is data (``Strips``), not code. A width that the ranks do
 from __future__ import annotations
 
 import contextlib
+import os
 
 import torch
 import torch.nn.functional as F
@@ -27,9 +28,12 @@ import torch.nn.functional as F
 REP = "Rep"  # diffusers' marker: a temporal upsampler that has seen frame 0 only
 # Extra neuronx-cc arguments for later graphs of a split decode, by stage and strip (frames, height, width): only graphs whose
 # results were compared with the default's on the device; every other graph keeps the backend's "--model-type transformer -O2"
-# (the last value of an option wins). At -O3 up2 takes 4 ms less per launch and up1 0.6 ms. NEVER for a graph that holds the
+# (the last value of an option wins). At -O3 up3 takes 8.5 ms less per launch, up2 4 and up1 0.6. NEVER for a graph that holds the
 # NKI kernel: at -O3 the fused up3 returned a wrong output (off by 640 to 2600 times its norm, finite) without any error.
-CC_ARGS = {(2, (4, 60, 26)): ["-O3"], (3, (8, 120, 52)): ["-O3"]}
+CC_ARGS = {(2, (4, 60, 26)): ["-O3"], (3, (8, 120, 52)): ["-O3"], (4, (8, 240, 104)): ["-O3"]}
+# Opt-in: up3's residual blocks as the NKI kernel of vae_nsconv_nki.py. Faster, but changes around it that should be harmless
+# (-O3, another selection of the halo) corrupted that stage's output, and the kernel's own test does not see it.
+VAE_NKI = os.environ.get("COSMOS3_VAE_NKI", "0") == "1"
 
 
 class _Repeat2x(torch.nn.Module):
@@ -401,7 +405,7 @@ def build_decoder(model: str, rank: int = 0, world: int = 1):
     vae = AutoencoderKLWan.from_pretrained(model, subfolder="vae", torch_dtype=torch.bfloat16).eval()
     backend = register()
     comp = lambda f: torch.compile(f, backend=backend, fullgraph=True, dynamic=False)
-    kernel = _tested_kernel(vae, comp) if world > 1 else None
+    kernel = _tested_kernel(vae, comp) if VAE_NKI and world > 1 else None
     return WanDecoder(vae, torch.device("neuron:0"), comp, rank=rank, world=world, kernel=kernel)
 
 
