@@ -54,3 +54,27 @@ def test_matches_attend(N, U, Ub, n, big):
     print(f"N={N}: kernel rel {rel(out):.2e}, attend bf16 rel {rel(b16):.2e}")
     assert bool(out.isfinite().all())
     assert rel(out) < 1.5 * rel(b16) + 1e-3
+
+
+def test_cache_key_covers_the_helpers():
+    """The on-disk kernel cache hashes the source of ``gen_attn`` only: nothing it calls may live outside it."""
+    import inspect
+
+    fns = {n for n, f in vars(G).items() if inspect.isfunction(f) and f.__module__ == G.__name__}
+    assert fns == {"gen_attn"}
+
+
+@pytest.mark.parametrize("scale,ok", [(1.0, True), (1.02, False), (float("nan"), False)])
+def test_engine_self_test(monkeypatch, scale, ok):
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from merlin.serving.cosmos3_nano.neuron import engine as E
+
+    fn = wrap_nki(nki.jit(G.gen_attn))[2]
+    monkeypatch.setattr(E, "_GEN_ATTN", lambda *a: fn(*a) * scale)
+    run = lambda: E.gen_attn_self_test(lambda f: f, torch.device("cpu"), 8, 2, 128, N=256)  # noqa: E731
+    if ok:
+        assert run() < 5e-3
+    else:
+        with pytest.raises(RuntimeError, match="self-test failed"):
+            run()

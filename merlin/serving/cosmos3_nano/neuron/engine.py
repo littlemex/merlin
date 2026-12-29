@@ -84,6 +84,31 @@ def _make_gen_attn():
 _GEN_ATTN = _make_gen_attn() if GEN_ATTN_NKI else None
 
 
+def gen_attn_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int = 1024, Ub: int = 128) -> float:
+    """One launch of the attention kernel on fixed inputs against FP32 ``C.attend`` on the host. Row maxima reach
+    several hundred, as on real activations; the last keys are padding whose values must not leak. Raises on a
+    mismatch."""
+    from .gen_attn_nki import MASKED
+
+    g = torch.Generator().manual_seed(0)
+    M = Ub + N
+    q = torch.randn(N, nq, hd, generator=g).to(BF16)
+    q[: N // 2] *= 90
+    k, v = (torch.randn(M, nkv, hd, generator=g).to(BF16) for _ in range(2))
+    keep = torch.arange(M) < M - 100
+    k[~keep], v[~keep] = 7.0, 100.0
+    bias = torch.where(keep, 0.0, MASKED).to(torch.float32)[:, None]
+    args = (q.reshape(N, nq * hd).t().contiguous(), k.reshape(M, nkv * hd).t().contiguous(), v.reshape(M, nkv * hd),
+            bias)
+    o = comp(lambda *a: _GEN_ATTN(*a))(*[t.to(dev) for t in args]).cpu().t().float()
+    ref = C.attend(q.float(), k.float(), v.float(), keep[None]).reshape(N, nq * hd)
+    err = float((o - ref).norm() / ref.norm())
+    if not err < 5e-3:  # NaN fails too
+        raise RuntimeError(f"NKI gen attention self-test failed: relative error {err:.3e} against FP32 (limit 5e-3); "
+                           f"kernel {o[0, :4].tolist()}, reference {ref[0, :4].tolist()}")
+    return err
+
+
 def _ar(t):
     import torch.distributed._functional_collectives as fc
 
@@ -201,6 +226,11 @@ class TPEngine:
         torch._dynamo.config.accumulated_recompile_limit = 1 << 20
         comp = partial(torch.compile, backend=register(), fullgraph=True, dynamic=False)
         kw = dict(hd=cfg.head_dim, eps=cfg.rms_norm_eps, tp=tp)
+        if _GEN_ATTN is not None:
+            t = time.time()
+            err = gen_attn_self_test(comp, self.dev, cfg.num_attention_heads // tp, cfg.num_key_value_heads // tp,
+                                     cfg.head_dim)
+            log(f"rank {rank}: NKI gen attention self-test: relative error {err:.2e} in {time.time() - t:.0f}s")
         self.und_g = comp(partial(und_body, **kw))
         self.gen_g = comp(partial(gen_body, **kw, q_chunk=Q_CHUNK))
         self.dec_g = comp(partial(dec_body, **kw))
