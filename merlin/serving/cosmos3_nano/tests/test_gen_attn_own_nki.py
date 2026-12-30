@@ -1,4 +1,4 @@
-"""``gen_attn`` of ``neuron/gen_attn_own_nki`` and ``gen_attn_own2_nki`` (one rank's queries, all heads, all keys) in the NKI simulator, no device."""
+"""``gen_attn`` of ``neuron/gen_attn_own_nki``, ``gen_attn_own2_nki`` and ``gen_attn_own3_nki`` (one rank's queries, all heads, all keys) in the NKI simulator, no device."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ LIMIT = 1.0e30
 
 
 @pytest.mark.skipif(os.environ.get("NKI_SIMULATOR") != "1", reason="needs NKI_SIMULATOR=1")
-@pytest.mark.parametrize("name", ["gen_attn_own_nki", "gen_attn_own2_nki"])
+@pytest.mark.parametrize("name", ["gen_attn_own_nki", "gen_attn_own2_nki", "gen_attn_own3_nki"])
 @pytest.mark.parametrize("n,pad,nkv,ub", [(576, 0, 4, 128), (608, 40, 2, 128), (256, 9, 2, 128), (548, 0, 2, 112), (516, 3, 2, 240)])
 def test_matches_attend_and_tells_an_overflow(n, pad, nkv, ub, name):
     nki = pytest.importorskip("nki")

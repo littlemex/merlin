@@ -44,17 +44,17 @@ def _main(rank, world, a):
         kv = torch.cat([y[:, -kvw:-kvw // 2], (y[:, c:] * r).to(x.dtype)], 1)
         return y[:, :-kvw].t().contiguous(), kv, (x + oT.t() @ wo).t().contiguous()
 
-    def fp8(x, oT, ln1, one, wa, sa, wb, sb):
-        xT = x.t().contiguous()
-        y = K(xT, ln1, wa, sa)
-        return y[:-kvw] * 1.0, y[-kvw:].t().contiguous(), xT + K(oT, one, wb, sb)
+    def fp8(x, oT, ln1, wa, sa, wb, sb):
+        xT = x.t().to(torch.float32).contiguous()
+        q, kv = K(xT, ln1, wa, sa)
+        return q, kv.t().contiguous(), K(oT, xT, wb, sb)[0]
 
     comp = lambda f: torch.compile(f, backend=register(), fullgraph=True, dynamic=False)  # noqa: E731
     put = lambda *t: [v.contiguous().to(dev) for v in t]  # noqa: E731
     u8 = lambda w: L.pack_linear(w).view(torch.uint8)  # noqa: E731
     base = put(x, o.t())
     fns = dict(bf16=(comp(bf16), base + put((qkv.float() * ln1.float()[:, None]).to(B), wo)),
-               fp8=(comp(fp8), base + put(ln1, torch.ones(1, dtype=B), u8(wa), sa, u8(wb), sb)))
+               fp8=(comp(fp8), base + put(ln1, u8(wa), sa, u8(wb), sb)))
     r = torch.rsqrt(x.float().pow(2).mean(1, keepdim=True) + eps)
     h = x.float() * ln1.float()  # the kernel rounds x * ln1 to FP8 and applies r to the product
     ref, full = [h @ qkv.float() * r, o.float() @ wo.float()], [F8.matmul_x8(h, wa, sa) * r, F8.matmul_x8(o, wb, sb)]
@@ -62,7 +62,7 @@ def _main(rank, world, a):
     for k, (f, args) in fns.items():
         t = time.time()
         q, kv, z = (v.cpu().float() for v in f(*args))
-        # kv, and z - x for o_proj (rounded to bf16 with x in it)
+        # kv, and z - x for o_proj (bf16: rounded with x in it)
         print(f"[r{rank}] {k}: compiled in {time.time() - t:.0f} s; v against FP32 {rel(kv[:, kvw // 2:], ref[0][:, -kvw // 2:]):.3e}, against "
               f"FP8 host {rel(kv[:, kvw // 2:], full[0][:, -kvw // 2:]):.3e}; o_proj {rel(z.t() - x.float(), ref[1]):.3e}, "
               f"{rel(z.t() - x.float(), full[1]):.3e}; finite {all(bool(v.isfinite().all()) for v in (q, kv, z))}", flush=True)

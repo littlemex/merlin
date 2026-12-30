@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 
 import pytest
@@ -117,18 +118,22 @@ def test_fp8_mlp_kernel(n, a_max, monkeypatch):
     x[3] = 0
     x[3, 7] = 50.0  # one large value: the largest h there can be
     monkeypatch.setattr(E, "_GEN_MLP8", E._make_mlp8())
-    y, d = E.split_mlp8(x, *q).float(), host_mlp(x, *q)
+    res = torch.randn(n, H, generator=torch.Generator().manual_seed(9))
+    y, d = E._GEN_MLP8(x.t().contiguous(), res.t().contiguous(), *q), host_mlp(x, *q)
+    assert y.dtype == torch.float32
+    y = y.t() - res
     assert float((y - d).norm() / d.norm()) < 1e-2
     assert float((y[3] - d[3]).norm() / d[3].norm()) < 1e-2
 
 
-def _host_linear(xT, ln, w, s):  # linear_fp8_nki.linear's contract
+def _host_linear(xT, by, w, s):  # linear_fp8_nki.linear's contract
     from merlin.serving.cosmos3_nano.model.fp8 import FP8, matmul_x8
     from merlin.serving.cosmos3_nano.neuron.linear_fp8_nki import unpack_linear
 
-    x, norm = xT.t().float(), ln.shape[0] > 1
+    x, norm = xT.t().float(), by.dim() == 1
     r = torch.rsqrt(x.pow(2).mean(1, keepdim=True) + 1e-6) if norm else 1.0
-    return (matmul_x8(x * ln.float() if norm else x, unpack_linear(w).view(FP8), s) * r).t().contiguous().to(xT.dtype)
+    y = (matmul_x8(x * by.float() if norm else x, unpack_linear(w).view(FP8), s) * r).t().contiguous().to(BF16)
+    return (y[:x.shape[1]], y[x.shape[1]:]) if norm else (by + y, (by + y).to(BF16))
 
 
 def test_fp8_layer_is_close_to_fp32(monkeypatch):
@@ -153,7 +158,7 @@ def test_fp8_layer_is_close_to_fp32(monkeypatch):
     monkeypatch.setattr(E, "_gather", lambda t: t)
     monkeypatch.setattr(E, "_GEN_ATTN_OWN", attn)
     monkeypatch.setattr(E, "_GEN_LIN8", _host_linear)
-    monkeypatch.setattr(E, "_GEN_MLP8", lambda xT, ln, wm, sm: torch.stack([0 * xT, host_mlp(xT.t(), ln, wm, sm).t().to(xT.dtype)]))
+    monkeypatch.setattr(E, "_GEN_MLP8", lambda xT, res, ln, wm, sm: res + host_mlp(xT.t(), ln, wm, sm).t())
     y, den = E.gen_split_body(E.stream_in_body(x), torch.zeros(3), cos, sin, uk, uv, None, None, cos.t(), sin.t(), *[t for t in sw if t is not None], hd=HD, eps=1e-6, tp=1)
     assert y.dtype == torch.float32 and torch.equal(E.stream_out_body(y), y.t().to(BF16))
     y = y.t()
@@ -166,7 +171,7 @@ def test_fp8_projection_self_test(monkeypatch):
     run = lambda: E.linear8_self_test(lambda f: f, torch.device("cpu"), 0, 64, sw, 1e-6)  # noqa: E731
     monkeypatch.setattr(E, "_GEN_LIN8", _host_linear)
     assert run() < 1e-2
-    monkeypatch.setattr(E, "_GEN_LIN8", lambda *a: _host_linear(*a) * 1.05)
+    monkeypatch.setattr(E, "_GEN_LIN8", lambda *a: tuple(t * 1.05 for t in _host_linear(*a)))
     with pytest.raises(RuntimeError, match="self-test failed"):
         run()
 
@@ -248,14 +253,12 @@ def test_own_test_rows_at_every_length():
 
 @sim
 @pytest.mark.parametrize("n,S", [(708, 112), (516, 112), (564, 48)])  # last blocks of 196, 4 and 52 queries
-@pytest.mark.parametrize("two", [False, True])
-def test_own_attention_self_test(n, S, two, monkeypatch):
+@pytest.mark.parametrize("name", ["gen_attn_own_nki", "gen_attn_own2_nki", "gen_attn_own3_nki"])
+def test_own_attention_self_test(n, S, name, monkeypatch):
     nki = pytest.importorskip("nki")
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-    from merlin.serving.cosmos3_nano.neuron import gen_attn_own2_nki, gen_attn_own_nki
-
-    fn = wrap_nki(nki.jit((gen_attn_own2_nki if two else gen_attn_own_nki).gen_attn))[2]
+    fn = wrap_nki(nki.jit(importlib.import_module("merlin.serving.cosmos3_nano.neuron." + name).gen_attn))[2]
     run = lambda: E.gen_attn_own_self_test(lambda f: f, torch.device("cpu"), 8, 2, 128, n, 4, S, 1e-6)  # noqa: E731
     monkeypatch.setattr(E, "_GEN_ATTN_OWN", fn)
     assert run() < 2e-2

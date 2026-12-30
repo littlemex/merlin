@@ -1,6 +1,6 @@
 """Without the device: perf-sim or BIRSim of the attention kernels. Not a pytest file.
 
-    python -m merlin.serving.cosmos3_nano.tests.kc_attn_own {own | own2 | sampled} n_generated_tokens n_prompt_keys [sim]
+    python -m merlin.serving.cosmos3_nano.tests.kc_attn_own {own | own2 | own3 | sampled} n_generated_tokens n_prompt_keys [sim]
 """
 
 import os
@@ -17,11 +17,11 @@ from nki.compiler.driver import _compile_bir_to_neff
 from nki.framework.compiled import CompileKernel, compile_kernel_to_nir
 
 from ..model import core as C
-from ..neuron import gen_attn_own2_nki, gen_attn_own_nki, gen_attn_sampled_nki
+from ..neuron import gen_attn_own2_nki, gen_attn_own3_nki, gen_attn_own_nki, gen_attn_sampled_nki
 
 which, N, ub, sim = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), len(sys.argv) > 4
 own = which != "sampled"
-G = dict(own=gen_attn_own_nki, own2=gen_attn_own2_nki, sampled=gen_attn_sampled_nki)[which]
+G = dict(own=gen_attn_own_nki, own2=gen_attn_own2_nki, own3=gen_attn_own3_nki, sampled=gen_attn_sampled_nki)[which]
 nq, nkv, n, M = (32, 8, N // 4, N + ub) if own else (8, 2, N, N + ub)
 g = torch.Generator().manual_seed(0)
 q, k, v = (torch.randn(a, b, 128, generator=g).bfloat16() for a, b in ((n, nq), (M, nkv), (M, nkv)))
