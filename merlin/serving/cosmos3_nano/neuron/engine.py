@@ -481,7 +481,7 @@ class SplitW(NamedTuple):
     kn: torch.Tensor  # [hd]
     wo: torch.Tensor  # [H, H]
     ln2: torch.Tensor  # [H]; for the FP8 MLP times its input scale, FP32
-    wm: torch.Tensor  # [I, 3 H] = mlp_nki.pack_mlp(wg, wu, wd); for the FP8 MLP its bytes as uint8
+    wm: torch.Tensor  # [I, 3 H] = mlp_nki.pack_mlp(wg, wu, wd); for the FP8 MLP mlp_fp8_nki.pack of its bytes, uint8
     sm: torch.Tensor | None = None  # FP8 MLP: [2 I + H] FP32 scales (mlp_fp8_nki.quantize)
     # FP8 projections: wqkv [out, H] (without ln1) and wo [H, H] are then linear_fp8_nki.pack_linear's bytes as uint8
     ln1: torch.Tensor | None = None  # [H]
