@@ -27,6 +27,7 @@ denoising step's gen pass reads them, so the und tower runs once per prompt inst
 from __future__ import annotations
 
 import os
+import time
 from collections import OrderedDict, deque
 from functools import partial
 from typing import NamedTuple
@@ -107,8 +108,9 @@ def _make_gen_attn():
 _GEN_ATTN, _GEN_ATTN_SAMPLED, _GEN_ATTN_OWN, _GEN_MLP = _make_gen_attn() if GEN_ATTN_NKI else (None,) * 4
 # With both flags, the calls that take the sampled kernel keep each token on one rank only: norms, projections, attention
 # queries and MLP run on Nb / tp tokens with the full gen weights. One all-gather of K and V per layer takes the place of the two
-# all-reduces. Costs 13.9 GB more weights per rank at TP=4.
-GEN_SPLIT = GEN_ATTN_NKI and GEN_AR_BF16
+# all-reduces. Costs 13.9 GB more weights per rank at TP=4, about 21 of 24 GB with all shards; COSMOS3_GEN_SPLIT=0 leaves it out where
+# something else needs that memory (the VAE decoder, for example).
+GEN_SPLIT = GEN_ATTN_NKI and GEN_AR_BF16 and os.environ.get("COSMOS3_GEN_SPLIT", "1") == "1"
 
 
 def gen_attn_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int = 1024, Ub: int = 128) -> float:
@@ -595,6 +597,7 @@ class TPEngine:
         self.den0 = torch.zeros(cfg.num_hidden_layers, dtype=torch.float32).to(self.dev)
         self._split_ok: set = set()  # (n, S) of ``split_lengths`` that passed the token-split self-test
         self._comp, self._sampled_ok = comp, set()  # (N, Ub) that passed the self-test
+        self._fallback_ok: set = set()  # (N, Ub) whose fallback graphs are loaded
         self.den_seen, self.reruns = 0.0, 0  # largest row sum of this rank's calls, calls computed again
         self.pred: torch.Tensor | None = None  # [N padded, C] prediction rows of the last gen from patches, on the device
         self.und_kv: OrderedDict[str, tuple] = OrderedDict()  # handle -> (per-layer [(k, v)], U, Ub)
@@ -742,6 +745,17 @@ class TPEngine:
             flat += self._throttle(self.und_all_gs[S](*[t for pair in kv[i:i + group] for t in pair]))
         return (*rows, list(zip(flat[::2], flat[1::2])), kmask.to(self.dev))
 
+    def _ready_fallback(self, Nb: int, Ub: int, run) -> None:
+        """Once per shape, before the first call at it: ``run`` launches what a rerun needs, the input graph at full length,
+        one exact layer (all layers share its graph) and the output graph. So they are compiled and loaded now, and not at the
+        first overflow, where a request would wait for them."""
+        if (Nb, Ub) in self._fallback_ok:
+            return
+        t0 = time.perf_counter()
+        wait(run())
+        self._fallback_ok.add((Nb, Ub))
+        self.log(f"rank {self.rank}: fallback to the exact kernel ready at {Nb} x {Ub + Nb} in {time.perf_counter() - t0:.1f} s")
+
     def _sampled_failed(self, den: torch.Tensor) -> bool:
         """Did any softmax row sum of this call exceed DEN_LIMIT (or is NaN) on any rank? The ranks agree on the
         answer before anyone branches: they hold different heads or queries, and must run the same collectives next."""
@@ -810,6 +824,11 @@ class TPEngine:
                 return xd
 
             if sampled:
+                def fallback():
+                    h = self.gen_gs[nki](embed(x, Nb) if split else xd, cd, sd, *kv[0], md, *self.gen_w[0])
+                    return h if td is None else self.out_g(h, *self.out_dev)
+
+                self._ready_fallback(Nb, Ub, fallback)
                 x0, den = xd, self.den0
                 if split:
                     self._split_self_test(n, S)
