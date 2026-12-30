@@ -81,6 +81,96 @@ def test_mlp_kernel(n, monkeypatch):
     assert float((y - d).norm() / d.norm()) < 1e-2
 
 
+def _fp8(w, a_max=None):
+    from merlin.serving.cosmos3_nano.neuron.mlp_fp8_nki import quantize
+
+    x = (3 * torch.randn(256, H, generator=torch.Generator().manual_seed(5))).float()
+    h = C.rmsnorm(x, w.ln2.float(), 1e-6)
+    a = torch.nn.functional.silu(h @ w.wg.float()) * (h @ w.wu.float())
+    return quantize(w.ln2, w.wg, w.wu, w.wd, (a_max or float(a.abs().max())) / 448)
+
+
+def test_fp8_mlp_host():
+    """The quantized arithmetic is close to FP32, uses only values Trainium's e4m3 has, and its input cannot overflow."""
+    from merlin.serving.cosmos3_nano.neuron.mlp_fp8_nki import host_mlp
+
+    w = _weights(BF16)
+    q = _fp8(w)
+    assert q[1].dtype == torch.uint8 and ((q[1] & 127) <= 0x77).all()  # 0x77: 240
+    x = (3 * torch.randn(64, H, generator=torch.Generator().manual_seed(1))).to(BF16)
+    d = C.mlp(C.rmsnorm(x.float(), w.ln2.float(), 1e-6), C.PathW(*[t.float() for t in w]))
+    assert float((host_mlp(x, *q) - d).norm() / d.norm()) < 8e-2  # six roundings to three mantissa bits, random data
+    peak = torch.zeros(1, H)
+    k = int(w.ln2.abs().argmax())
+    peak[0, k] = 100.0
+    h = peak * torch.rsqrt(peak.pow(2).mean() + 1e-6) * q[0]
+    assert 230 < float(h.abs().max()) < 240
+
+
+@sim
+@pytest.mark.parametrize("n,a_max", [(64, None), (512, None), (836, None), (836, 0.02)])  # the last: many values at the clamp
+def test_fp8_mlp_kernel(n, a_max, monkeypatch):
+    from merlin.serving.cosmos3_nano.neuron.mlp_fp8_nki import host_mlp
+
+    q = _fp8(_weights(BF16), a_max)
+    x = (3 * torch.randn(n, H, generator=torch.Generator().manual_seed(n))).to(BF16)
+    x[3] = 0
+    x[3, 7] = 50.0  # one large value: the largest h there can be
+    monkeypatch.setattr(E, "_GEN_MLP8", E._make_mlp8())
+    y, d = E.split_mlp8(x, *q).float(), host_mlp(x, *q)
+    assert float((y - d).norm() / d.norm()) < 1e-2
+    assert float((y[3] - d[3]).norm() / d[3].norm()) < 1e-2
+
+
+def _host_linear(xT, ln, w, s):  # linear_fp8_nki.linear's contract
+    from merlin.serving.cosmos3_nano.model.fp8 import FP8, matmul_x8
+    from merlin.serving.cosmos3_nano.neuron.linear_fp8_nki import unpack_linear
+
+    x, norm = xT.t().float(), ln.shape[0] > 1
+    r = torch.rsqrt(x.pow(2).mean(1, keepdim=True) + 1e-6) if norm else 1.0
+    return (matmul_x8(x * ln.float() if norm else x, unpack_linear(w).view(FP8), s) * r).t().contiguous().to(xT.dtype)
+
+
+def test_fp8_layer_is_close_to_fp32(monkeypatch):
+    """``gen_split_body`` with all seven layers in FP8, the kernels replaced by their host forms, one rank."""
+    from merlin.serving.cosmos3_nano.neuron.mlp_fp8_nki import host_mlp
+
+    w, n, S = _weights(BF16), 64, 16
+    g = torch.Generator().manual_seed(1)
+    x, uk, uv = torch.randn(n, H, generator=g), torch.randn(S, NKV * HD, generator=g), torch.randn(S, NKV * HD, generator=g)
+    ang = torch.rand(n, HD // 2, generator=g).repeat(1, 2)
+    cos, sin = ang.cos(), ang.sin()
+    wf = C.PathW(*[t.float() for t in w])
+    h = C.rmsnorm(x, wf.ln2, 1e-6)
+    a = torch.nn.functional.silu(h @ wf.wg) * (h @ wf.wu)
+    sw = E.SplitW.of([_shard(w, r) for r in range(TP)], float(a.abs().max()) / 448)
+    assert sw.wqkv.dtype == sw.wo.dtype == torch.uint8 and sw.so is not None
+
+    def attn(qT, kT, v, kmask, qmask, cosT, sinT, qn):
+        q = C.apply_rope(C.rmsnorm(qT.t().reshape(n, NQ, HD), qn.float(), 1e-6), cosT.t(), sinT.t())
+        return C.attend(q, kT.t().reshape(-1, NKV, HD), v.reshape(-1, NKV, HD), None).t().contiguous(), torch.ones(1)
+
+    monkeypatch.setattr(E, "_gather", lambda t: t)
+    monkeypatch.setattr(E, "_GEN_ATTN_OWN", attn)
+    monkeypatch.setattr(E, "_GEN_LIN8", _host_linear)
+    monkeypatch.setattr(E, "_GEN_MLP8", lambda xT, ln, wm, sm: torch.stack([0 * xT, host_mlp(xT.t(), ln, wm, sm).t().to(xT.dtype)]))
+    y, den = E.gen_split_body(E.stream_in_body(x), torch.zeros(3), cos, sin, uk, uv, None, None, cos.t(), sin.t(), *[t for t in sw if t is not None], hd=HD, eps=1e-6, tp=1)
+    assert y.dtype == torch.float32 and torch.equal(E.stream_out_body(y), y.t().to(BF16))
+    y = y.t()
+    ref = C.gen_layer(x, wf, cos, sin, HD, 1e-6, uk.reshape(S, NKV, HD), uv.reshape(S, NKV, HD))
+    assert den.tolist() == [0, 0, 1] and float(((y - x) - (ref - x)).norm() / (ref - x).norm()) < 8e-2
+
+
+def test_fp8_projection_self_test(monkeypatch):
+    sw = E.SplitW.of([_shard(_weights(BF16), r) for r in range(TP)], 1.0)
+    run = lambda: E.linear8_self_test(lambda f: f, torch.device("cpu"), 0, 64, sw, 1e-6)  # noqa: E731
+    monkeypatch.setattr(E, "_GEN_LIN8", _host_linear)
+    assert run() < 1e-2
+    monkeypatch.setattr(E, "_GEN_LIN8", lambda *a: _host_linear(*a) * 1.05)
+    with pytest.raises(RuntimeError, match="self-test failed"):
+        run()
+
+
 @sim
 def test_self_test(monkeypatch):
     w = _weights(BF16)
@@ -158,13 +248,14 @@ def test_own_test_rows_at_every_length():
 
 @sim
 @pytest.mark.parametrize("n,S", [(708, 112), (516, 112), (564, 48)])  # last blocks of 196, 4 and 52 queries
-def test_own_attention_self_test(n, S, monkeypatch):
+@pytest.mark.parametrize("two", [False, True])
+def test_own_attention_self_test(n, S, two, monkeypatch):
     nki = pytest.importorskip("nki")
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-    from merlin.serving.cosmos3_nano.neuron import gen_attn_own_nki
+    from merlin.serving.cosmos3_nano.neuron import gen_attn_own2_nki, gen_attn_own_nki
 
-    fn = wrap_nki(nki.jit(gen_attn_own_nki.gen_attn))[2]
+    fn = wrap_nki(nki.jit((gen_attn_own2_nki if two else gen_attn_own_nki).gen_attn))[2]
     run = lambda: E.gen_attn_own_self_test(lambda f: f, torch.device("cpu"), 8, 2, 128, n, 4, S, 1e-6)  # noqa: E731
     monkeypatch.setattr(E, "_GEN_ATTN_OWN", fn)
     assert run() < 2e-2
@@ -172,3 +263,16 @@ def test_own_attention_self_test(n, S, monkeypatch):
         monkeypatch.setattr(E, "_GEN_ATTN_OWN", broken)
         with pytest.raises(RuntimeError, match="self-test failed"):
             run()
+
+
+@sim
+def test_fp8_self_test(monkeypatch):
+    lnh, wm, sm = _fp8(_weights(BF16))
+    fn = E._make_mlp8()
+    monkeypatch.setattr(E, "_gather", lambda t: t)  # one rank
+    run = lambda: E.split_self_test(lambda f: f, torch.device("cpu"), 0, 1, 256, 64, lnh, wm, 1e-6, sm)  # noqa: E731
+    monkeypatch.setattr(E, "_GEN_MLP8", fn)
+    assert run() < 1e-2
+    monkeypatch.setattr(E, "_GEN_MLP8", lambda *a: fn(*a) * 1.05)
+    with pytest.raises(RuntimeError, match="MLP kernel"):
+        run()

@@ -94,23 +94,57 @@ GEN_AR_BF16 = os.environ.get("COSMOS3_GEN_AR_BF16", "0") == "1"
 GEN_ATTN_NKI = os.environ.get("COSMOS3_GEN_ATTN_NKI", "0") == "1"
 
 
-def _make_gen_attn():
-    """(exact attention, sampled attention, own-query attention, MLP) kernels, built at import time: defining an nki.jit kernel while dynamo traces fails."""
-    import nki
-    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-
-    from . import gen_attn_nki, gen_attn_own_nki, gen_attn_sampled_nki, mlp_nki
-
-    fs = (gen_attn_nki.gen_attn, gen_attn_sampled_nki.gen_attn, gen_attn_own_nki.gen_attn, mlp_nki.mlp)
-    return tuple(wrap_nki(nki.jit(f))[2] for f in fs)
-
-
-_GEN_ATTN, _GEN_ATTN_SAMPLED, _GEN_ATTN_OWN, _GEN_MLP = _make_gen_attn() if GEN_ATTN_NKI else (None,) * 4
 # With both flags, the calls that take the sampled kernel keep each token on one rank only: norms, projections, attention
 # queries and MLP run on Nb / tp tokens with the full gen weights. One all-gather of K and V per layer takes the place of the two
 # all-reduces. Costs 13.9 GB more weights per rank at TP=4, about 21 of 24 GB with all shards; COSMOS3_GEN_SPLIT=0 leaves it out where
 # something else needs that memory (the VAE decoder, for example).
 GEN_SPLIT = GEN_ATTN_NKI and GEN_AR_BF16 and os.environ.get("COSMOS3_GEN_SPLIT", "1") == "1"
+
+# The seven linear layers of the token-split layers in FP8 x FP8 (mlp_fp8_nki.py, linear_fp8_nki.py), for every long call. The value is the directory of nvidia/Cosmos3-Nano-FP8, which gives the
+# calibrated scales of activations; the weights are quantized from the model's own, with one scale per output channel. The full weights of a rank are then
+# held in FP8 only (7 GB instead of 13.9). Opt-in, a trade of accuracy for time.
+GEN_FP8 = os.environ.get("COSMOS3_GEN_FP8", "") if GEN_SPLIT else ""
+
+
+# With COSMOS3_GEN_FP8 the token-split layers take the own-query attention in its faster form (gen_attn_own2_nki.py: same arithmetic, the
+# softmax weights stationary). Its second output is the row sum of every query, not the largest per block.
+def _make_gen_attn():
+    """(exact attention, sampled attention, own-query attention, MLP) kernels, built at import time: defining an nki.jit kernel while dynamo traces fails."""
+    import nki
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from . import gen_attn_nki, gen_attn_own2_nki, gen_attn_own_nki, gen_attn_sampled_nki, mlp_nki
+
+    fs = (gen_attn_nki.gen_attn, gen_attn_sampled_nki.gen_attn, (gen_attn_own2_nki if GEN_FP8 else gen_attn_own_nki).gen_attn, mlp_nki.mlp)
+    return tuple(wrap_nki(nki.jit(f))[2] for f in fs)
+
+
+_GEN_ATTN, _GEN_ATTN_SAMPLED, _GEN_ATTN_OWN, _GEN_MLP = _make_gen_attn() if GEN_ATTN_NKI else (None,) * 4
+
+
+def _make_mlp8():
+    import nki
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from . import mlp_fp8_nki
+
+    return wrap_nki(nki.jit(mlp_fp8_nki.mlp))[2]
+
+
+_GEN_MLP8 = _make_mlp8() if GEN_FP8 else None
+
+
+def _make_linear8():
+    import nki
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from . import linear_fp8_nki
+
+    return wrap_nki(nki.jit(linear_fp8_nki.linear))[2]
+
+
+# q / k / v and o_proj of the same layers in FP8 x FP8 too (linear_fp8_nki.py)
+_GEN_LIN8 = _make_linear8() if GEN_FP8 else None
 
 
 def gen_attn_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int = 1024, Ub: int = 128) -> float:
@@ -284,9 +318,10 @@ def split_lengths(N: int, U: int, tp: int) -> tuple[int, int]:
     return n, -(-(U + tp * n) // 128) * 128 - tp * n
 
 
-def split_self_test(comp, dev, rank: int, tp: int, n: int, width: int, ln2, wm, eps: float) -> float:
+def split_self_test(comp, dev, rank: int, tp: int, n: int, width: int, ln2, wm, eps: float, sm=None) -> float:
     """The two parts a token-split layer adds, at the shapes about to be used: the K/V all-gather of [n, width] must arrive
-    exactly (each rank knows what the others send), and the MLP kernel must agree with FP32 host math on every 16th token.
+    exactly (each rank knows what the others send), and the MLP kernel must agree with FP32 host math on every 16th token
+    (with ``sm``, the FP8 kernel with the same quantization on the host).
     Raises on a failure. On "meta" tensors it only traces the graphs."""
     from .mlp_nki import unpack_mlp
 
@@ -300,12 +335,17 @@ def split_self_test(comp, dev, rank: int, tp: int, n: int, width: int, ln2, wm, 
         msg += [f"all-gather: block from rank {r} is wrong, {y[r, 0, :4].tolist()} for {want[0, :4].tolist()}"
                 for r in range(tp) for want in [sent(r)] if not torch.equal(y[r], want)]
     x = (3 * torch.randn(n, ln2.shape[0], generator=torch.Generator().manual_seed(rank))).to(BF16)
-    y = comp(split_mlp)(x.to(dev), ln2, wm)
+    y = comp(split_mlp)(x.to(dev), ln2, wm) if sm is None else comp(split_mlp8)(x.to(dev), ln2, wm, sm)
     err = 0.0
     if y.device.type != "meta":
         xs, y = x[::16].float(), y.cpu()[::16].float()
-        w = C.PathW(*[None] * 8, *[t.float() for t in unpack_mlp(wm.cpu())])
-        d = C.mlp(C.rmsnorm(xs, ln2.cpu().float(), eps), w)
+        if sm is None:
+            w = C.PathW(*[None] * 8, *[t.float() for t in unpack_mlp(wm.cpu())])
+            d = C.mlp(C.rmsnorm(xs, ln2.cpu().float(), eps), w)
+        else:
+            from .mlp_fp8_nki import host_mlp
+
+            d = host_mlp(xs, ln2.cpu(), wm.cpu(), sm.cpu(), eps)
         err = float((y - d).norm() / d.norm())
         if not err < 1e-2:  # NaN fails too
             msg.append(f"MLP kernel: relative error {err:.3e} (limit 1e-2), {y[0, :4].tolist()} for {d[0, :4].tolist()}")
@@ -314,6 +354,34 @@ def split_self_test(comp, dev, rank: int, tp: int, n: int, width: int, ln2, wm, 
         print(msg, flush=True)
         raise RuntimeError(msg)
     return err
+
+
+def linear8_self_test(comp, dev, rank: int, n: int, w: "SplitW", eps: float) -> float:
+    """The FP8 projection kernel in both forms (input norm + q / k / v; o_proj) at the shapes and with the weights of a layer, on fixed inputs,
+    against ``fp8.matmul_x8`` on the host for every 16th token. Raises on a failure. On "meta" tensors it only traces the graphs."""
+    from ..model.fp8 import matmul_x8
+    from .linear_fp8_nki import EPS, unpack_linear
+
+    if eps != EPS:
+        raise ValueError(f"linear_fp8_nki.py has rms_norm_eps {EPS} built in, the config says {eps}")
+    x = 3 * torch.randn(n, w.ln1.shape[0], generator=torch.Generator().manual_seed(100 + rank))
+    x = (x * torch.logspace(-1, 1, n)[:, None]).to(BF16)
+    xT, worst = x.t().contiguous().to(dev), 0.0
+    for name, ln, q, s in (("q / k / v", w.ln1, w.wqkv, w.sqkv), ("o_proj", w.ln1[:1] * 1.0, w.wo, w.so)):
+        y = comp(lambda *a: _GEN_LIN8(*a))(xT, ln, q, s)
+        if y.device.type == "meta":
+            continue
+        y, xs = y.cpu().t()[::16].float(), x[::16].float()
+        r = torch.rsqrt(xs.pow(2).mean(1, keepdim=True) + eps) if ln.shape[0] > 1 else 1.0
+        d = matmul_x8(xs * ln.cpu().float() if ln.shape[0] > 1 else xs, unpack_linear(q.cpu()).contiguous().view(torch.float8_e4m3fn), s.cpu()) * r
+        err = float(((y - d).norm(dim=1) / d.norm(dim=1)).max())
+        if not err < 1e-2:  # NaN fails too
+            msg = (f"FP8 {name} kernel self-test failed on rank {rank} at {n} tokens: relative error of the worst token {err:.3e} (limit 1e-2), "
+                   f"kernel {y[0, :4].tolist()}, reference {d[0, :4].tolist()}")
+            print(msg, flush=True)
+            raise RuntimeError(msg)
+        worst = max(worst, err)
+    return worst
 
 
 # ----------------------------------------------------------------------------------------- graph bodies
@@ -357,18 +425,33 @@ class SplitW(NamedTuple):
     qn: torch.Tensor  # [hd]
     kn: torch.Tensor  # [hd]
     wo: torch.Tensor  # [H, H]
-    ln2: torch.Tensor  # [H]
-    wm: torch.Tensor  # [I, 3 H] = mlp_nki.pack_mlp(wg, wu, wd)
+    ln2: torch.Tensor  # [H]; for the FP8 MLP times its input scale, FP32
+    wm: torch.Tensor  # [I, 3 H] = mlp_nki.pack_mlp(wg, wu, wd); for the FP8 MLP its bytes as uint8
+    sm: torch.Tensor | None = None  # FP8 MLP: [2 I + H] FP32 scales (mlp_fp8_nki.quantize)
+    # FP8 projections: wqkv [out, H] (without ln1) and wo [H, H] are then linear_fp8_nki.pack_linear's bytes as uint8
+    ln1: torch.Tensor | None = None  # [H]
+    sqkv: torch.Tensor | None = None  # [out] FP32, one scale per output channel
+    so: torch.Tensor | None = None  # [H] FP32
 
     @classmethod
-    def of(cls, shards: list[C.PathW]) -> "SplitW":
+    def of(cls, shards: list[C.PathW], a_scale: float | None = None) -> "SplitW":
+        """``a_scale``: MLP in FP8, with this input scale of down_proj from the FP8 checkpoint."""
         from .mlp_nki import pack_mlp
 
         w = shards[0]
         cat = lambda f, dim: torch.cat([getattr(s, f) for s in shards], dim)  # noqa: E731
         wqkv = torch.cat([cat(f, 1) for f in ("wq", "wk", "wv")], 1)
-        return cls((wqkv.to(torch.float32) * w.ln1.to(torch.float32)[:, None]).to(wqkv.dtype), w.qn, w.kn, cat("wo", 0), w.ln2,
-                   pack_mlp(cat("wg", 1), cat("wu", 1), cat("wd", 0)))
+        attn = (wqkv.to(torch.float32) * w.ln1.to(torch.float32)[:, None]).to(wqkv.dtype), w.qn, w.kn, cat("wo", 0)
+        ffn = cat("wg", 1), cat("wu", 1), cat("wd", 0)
+        if a_scale is None:
+            return cls(*attn, w.ln2, pack_mlp(*ffn))
+        from .mlp_fp8_nki import quantize
+
+        from ..model.fp8 import per_channel
+        from .linear_fp8_nki import pack_linear
+
+        (q, sq), (o, so) = per_channel(wqkv), per_channel(attn[3])
+        return cls(pack_linear(q).view(torch.uint8), w.qn, w.kn, pack_linear(o).view(torch.uint8), *quantize(w.ln2, *ffn, a_scale), w.ln1, sq, so)
 
 
 def split_project(x, w: SplitW, kvw: int, eps: float):
@@ -389,17 +472,27 @@ def norm_rope(t, w, cos, sin, eps: float):
 
 def split_mlp(x, ln2, wm, *add):
     """MLP(norm(x)) of the own tokens with the kernel, plus ``add``, summed in FP32 and rounded once."""
-    y = _GEN_MLP(x.t().contiguous(), ln2, wm)
+    return _sum_halves(_GEN_MLP(x.t().contiguous(), ln2, wm), x.dtype, add)
+
+
+def split_mlp8(x, lnh, wm, sm, *add):
+    """``split_mlp`` with the FP8 kernel."""
+    return _sum_halves(_GEN_MLP8(x.t().contiguous(), lnh, wm, sm), x.dtype, add)
+
+
+def _sum_halves(y, dtype, add):
     s = (y[0].to(torch.float32) + y[1].to(torch.float32)).t()
     for t in add:
         s = s + t.to(torch.float32)
-    return s.to(x.dtype).contiguous()
+    return s.to(dtype).contiguous()
 
 
 def split_finish(x, o, w: SplitW):
     """``C.finish_layer`` of the own tokens; o [n, nq hd]: their attention outputs. The residual stream is rounded once per layer
     instead of twice: x + o_proj is rounded only for the MLP's input."""
     o = o @ w.wo
+    if w.sm is not None:
+        return split_mlp8(x + o, w.ln2, w.wm, w.sm, x, o)
     return split_mlp(x + o, w.ln2, w.wm, x, o)
 
 
@@ -408,11 +501,30 @@ def gen_split_body(x, den, cos, sin, und_k, und_v, kmask, qmask, cosT, sinT, *w,
     qmask [n, 1] (kmask's rows; ``split_lengths``). und_k, und_v [S, nkv hd]: all KV heads (``und_all_body``)."""
     w = SplitW(*w)
     kvw = und_k.shape[1]
+    if w.sqkv is not None:
+        return gen_split8_body(x, den, cos, sin, und_k, und_v, kmask, qmask, cosT, sinT, w, eps)
     q, k, v = split_project(x, w, kvw, eps)
     kv = _gather(torch.cat([norm_rope(k, w.kn, cos, sin, eps), v], 1))
     oT, d = _GEN_ATTN_OWN(q.t().contiguous(), torch.cat([und_k, kv[:, :kvw]], 0).t().contiguous(),
                           torch.cat([und_v, kv[:, kvw:]], 0).contiguous(), kmask, qmask, cosT, sinT, w.qn)
     return split_finish(x, oT.t(), w), torch.cat([den[1:], d.amax().reshape(1)])
+
+
+def gen_split8_body(x32, den, cos, sin, und_k, und_v, kmask, qmask, cosT, sinT, w: SplitW, eps: float):
+    """``gen_split_body`` with all seven linear layers in FP8. All kernels are feature-major, and so is the residual stream here: x32 [H, n].
+    It stays in FP32 from layer to layer (``stream_in_body``, ``stream_out_body``) and is rounded only as the kernels' input: a rounding of the stream
+    itself adds up over the layers. q, k and v leave the kernel with the whole input norm applied."""
+    f = torch.float32
+    kvw, xT = und_k.shape[1], x32.to(BF16).contiguous()
+    y = _GEN_LIN8(xT, w.ln1, w.wqkv, w.sqkv)
+    kv = y[-2 * kvw:].t()
+    kv = _gather(torch.cat([norm_rope(kv[:, :kvw], w.kn, cos, sin, eps), kv[:, kvw:]], 1))
+    oT, d = _GEN_ATTN_OWN(y[:-2 * kvw].contiguous(), torch.cat([und_k, kv[:, :kvw]], 0).t().contiguous(),
+                          torch.cat([und_v, kv[:, kvw:]], 0).contiguous(), kmask, qmask, cosT, sinT, w.qn)
+    oT = _GEN_LIN8(oT, w.ln1[:1] * 1.0, w.wo, w.so)
+    p = x32 + oT.to(f)
+    y = _GEN_MLP8(p.to(BF16).contiguous(), w.ln2, w.wm, w.sm)
+    return (p + (y[0].to(f) + y[1].to(f))).contiguous(), torch.cat([den[1:], d.amax().reshape(1)])
 
 
 def und_all_body(*kv, tp: int, S: int):
@@ -429,6 +541,16 @@ def und_all_body(*kv, tp: int, S: int):
 def gather_body(x):
     """Own tokens [n, H] of every rank -> all tokens, the same bits on every rank."""
     return _gather(x) * 1.0
+
+
+def stream_in_body(x):
+    """Own tokens [n, H] -> ``gen_split8_body``'s residual stream [H, n] FP32."""
+    return x.t().to(torch.float32).contiguous()
+
+
+def stream_out_body(x32):
+    """``gather_body`` of that stream, rounded to BF16 here."""
+    return _gather(x32.t().to(BF16)) * 1.0
 
 
 def gen_group_body(x, cos, sin, kmask, *flat, hd: int, eps: float, tp: int, q_chunk: int, nki: bool = False):
@@ -556,9 +678,12 @@ class TPEngine:
             from .mlp_nki import EPS
 
             assert EPS == cfg.rms_norm_eps, (EPS, cfg.rms_norm_eps)
+            q8 = Source(GEN_FP8) if GEN_FP8 else None
+            keep = ("qn", "kn", "ln1") if GEN_FP8 else ("qn", "kn", "ln2")  # tensors that the own shard already has on the device
             for i, own in enumerate(self.gen_w):
-                w = SplitW.of([load_path(src, cfg, i, GEN, BF16, tp, r) for r in range(tp)])
-                self.split_w.append(SplitW(*[getattr(own, f) if f in ("qn", "kn", "ln2") else t.contiguous().to(self.dev)
+                a = float(q8.get(f"layers.{i}.{GEN['wd']}.input_scale")) if q8 else None
+                w = SplitW.of([load_path(src, cfg, i, GEN, BF16, tp, r) for r in range(tp)], a)
+                self.split_w.append(SplitW(*[getattr(own, f) if f in keep else None if t is None else t.contiguous().to(self.dev)
                                              for f, t in zip(w._fields, w)]))
         vs = cfg.vocab_size // tp
         self.lm = src.get_slice("lm_head.weight", 0, rank * vs, (rank + 1) * vs).t().to(BF16).contiguous().to(self.dev)
@@ -582,6 +707,7 @@ class TPEngine:
         self.gen_gs = {n: comp(partial(gen_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
         self.gen_smp_g = comp(partial(gen_sampled_body, **kw))
         self.gen_split_g, self.gather_g = comp(partial(gen_split_body, **kw)), comp(gather_body)
+        self.stream_in_g, self.stream_out_g = comp(stream_in_body), comp(stream_out_body)  # GEN_FP8
         self.und_all_gs: dict = {}  # prompt rows S -> compiled ``und_all_body``
         self.gen_grp_gs = {n: comp(partial(gen_group_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
         self.gen_small = (GEN_SMALL_NKI, GEN_GROUP)
@@ -720,10 +846,11 @@ class TPEngine:
         a = gen_attn_own_self_test(self._comp, self.dev, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, n,
                                    self.tp, S, cfg.rms_norm_eps)
         m = split_self_test(self._comp, self.dev, self.rank, self.tp, n, 2 * cfg.num_key_value_heads * cfg.head_dim, w.ln2,
-                            w.wm, cfg.rms_norm_eps)
+                            w.wm, cfg.rms_norm_eps, w.sm)
+        p = linear8_self_test(self._comp, self.dev, self.rank, n, w, cfg.rms_norm_eps) if w.sqkv is not None else 0.0
         self._split_ok.add((n, S))
         self.log(f"rank {self.rank}: token-split self-test at {n} of {S + self.tp * n} tokens: all-gather exact, relative error of the "
-                 f"attention kernel {a:.2e}, of the MLP kernel {m:.2e}")
+                 f"attention kernel {a:.2e}, of the MLP kernel {m:.2e}, of the FP8 projections {p:.2e}")
 
     def _split_geometry(self, handle: str, cos, sin, N: int) -> tuple:
         """``split_geom`` of a handle from the padded host tables of all tokens, N of them real."""
@@ -833,9 +960,12 @@ class TPEngine:
                 if split:
                     self._split_self_test(n, S)
                     rope, own, kv_all, ms = self.split_geom[handle]
+                    fp8 = self.split_w[0].sqkv is not None
+                    if fp8:
+                        xd = self._throttle(self.stream_in_g(xd))
                     for w, (k, v) in zip(self.split_w, kv_all):
-                        xd, den = self._throttle(self.gen_split_g(xd, den, *rope, k, v, ms, *own, *w))
-                    xd = self._throttle(self.gather_g(xd))
+                        xd, den = self._throttle(self.gen_split_g(xd, den, *rope, k, v, ms, *own, *[t for t in w if t is not None]))
+                    xd = self._throttle((self.stream_out_g if fp8 else self.gather_g)(xd))
                 else:
                     self._sampled_self_test(Nb, Ub)
                     for w, (k, v) in zip(self.gen_w, kv):

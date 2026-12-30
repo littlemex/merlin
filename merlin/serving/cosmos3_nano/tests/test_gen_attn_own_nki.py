@@ -1,7 +1,8 @@
-"""``neuron/gen_attn_own_nki.gen_attn`` (one rank's queries, all heads, all keys) in the NKI simulator, no device."""
+"""``gen_attn`` of ``neuron/gen_attn_own_nki`` and ``gen_attn_own2_nki`` (one rank's queries, all heads, all keys) in the NKI simulator, no device."""
 
 from __future__ import annotations
 
+import importlib
 import os
 
 import pytest
@@ -15,11 +16,13 @@ LIMIT = 1.0e30
 
 
 @pytest.mark.skipif(os.environ.get("NKI_SIMULATOR") != "1", reason="needs NKI_SIMULATOR=1")
+@pytest.mark.parametrize("name", ["gen_attn_own_nki", "gen_attn_own2_nki"])
 @pytest.mark.parametrize("n,pad,nkv,ub", [(576, 0, 4, 128), (608, 40, 2, 128), (256, 9, 2, 128), (548, 0, 2, 112), (516, 3, 2, 240)])
-def test_matches_attend_and_tells_an_overflow(n, pad, nkv, ub):
+def test_matches_attend_and_tells_an_overflow(n, pad, nkv, ub, name):
     nki = pytest.importorskip("nki")
     hop = pytest.importorskip("libtorch_neuronx_lite.nki.nki_hop")
-    from merlin.serving.cosmos3_nano.neuron import gen_attn_own_nki as G
+    G = importlib.import_module("merlin.serving.cosmos3_nano.neuron." + name)
+    two = name == "gen_attn_own2_nki"  # one row sum per query
 
     N, nq = 4 * n, 4 * nkv
     off = -(-ub // 128) * 128 + 5  # a generated key that is not in the sample
@@ -51,10 +54,12 @@ def test_matches_attend_and_tells_an_overflow(n, pad, nkv, ub):
     qr = C.apply_rope(C.rmsnorm(q.float(), qn.float(), 1e-6), cos.float(), sin.float())
     ref = C.attend(qr, k.float(), v.float(), keep[None])[:real]
     o = o.t().float()[:real]
-    assert den.shape == (nkv, 4 * -(-n // 512)) and bool(((den > 0) & (den <= LIMIT)).all())
+    assert den.shape == ((nq, n) if two else (nkv, 4 * -(-n // 512)))
+    assert bool(((den[:, :real] if two else den) > 0).all()) and bool((den <= LIMIT).all())
+    assert not two or bool((den[:, real:] == 0).all())
     assert float((o - ref).norm() / ref.norm()) < 2e-2
     tail = slice((n - 1) // 512 * 512, real)
     assert float((o[tail] - ref[tail]).norm() / ref[tail].norm()) < 2e-2
     h, i = 5, real - 1  # a real query of head 5 whose peak is not in the sample
     q[i, h] = along(i)[h // 4]
-    assert (~(run()[1] <= LIMIT)).nonzero().tolist() == [[h // 4, h % 4 * -(-n // 512) + i // 512]]
+    assert (~(run()[1] <= LIMIT)).nonzero().tolist() == [[h, i] if two else [h // 4, h % 4 * -(-n // 512) + i // 512]]
