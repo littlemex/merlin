@@ -49,7 +49,7 @@ Found during the Cosmos3-Nano bring-up on `trn2.3xlarge` (TP=4 over 4 LNC=2 logi
 
 9. **Per-token activation scales in an FP8 gen MLP gain nothing.** Host, one real 93-frame call, mean relative error of the MLP's
    output over the 36 layers: NVIDIA's recipe (one scale per tensor) 0.0458, one weight scale per output channel 0.0452, per-token
-   activation scales on top 0.0452 (`tests/host_fp8_mlp.py`). `neuron/mlp_fp8_nki.py` therefore has one activation scale per layer.
+   activation scales on top 0.0452. `neuron/mlp_fp8_nki.py` therefore has one activation scale per layer.
 
 10. **Giving up V's weakest direction per KV head to carry the attention row sums** (one matmul less per key tile): chosen from the weights,
    it costs 1.8% / 2.5% / 15.4% of the attention output in layers 0 / 6 / 12 of a 93-frame call; chosen from the call's own V still 4.7% in
