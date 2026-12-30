@@ -38,6 +38,7 @@ def test_bucket():
     assert E.bucket(9360, (128, 2048), 256, 16384) == 9472
     with pytest.raises(ValueError):
         E.bucket(16385, (128, 2048), 256, 16384)
+    assert E.bucket(22080, E.GEN_BUCKETS, E.GEN_ALIGN, E.GEN_MAX_NKI) == 22272  # 720p x 93 frames, kernel only
 
 
 def test_und_body_padded_rows_do_not_change_real_rows():

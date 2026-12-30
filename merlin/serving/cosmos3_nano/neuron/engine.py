@@ -47,6 +47,7 @@ GEN_BUCKETS = (128, 256, 512, 1024, 2048)
 # disk): 480p x 93 frames = 9360 tokens runs at 9472 (2.66 s/call) instead of a 10240 bucket (3.03 s/call).
 GEN_ALIGN = 256
 GEN_MAX = 16384
+GEN_MAX_NKI = 22528  # with the attention kernel, whose scores never reach HBM: 720p x 93 frames = 22080 tokens
 Q_CHUNK = 1024  # gen attention query chunk (1024 / 2048 / 4096 measured equal at 93 frames)
 CTX_BUCKETS = (512, 1024, 2048, 4096)  # Reasoner KV cache lengths
 KV_SLOTS = 4  # und K/V sets kept for diffusion (cond + uncond of 2 prompts)
@@ -288,16 +289,20 @@ def gen_attn_own_self_test(comp, dev, nq: int, nkv: int, hd: int, n: int, tp: in
     o, den = fn(turn(q), *rest)
     if den.device.type == "meta":
         return 0.0
-    o, den = o.cpu().t().float()[:real], den.cpu()
+    # The host computes every 16th row, the peaked one and the whole last block; all rows would take minutes at 480p x 189 frames. The
+    # overall error is that of every 16th row alone, so that each block of up to 512 counts by its size.
+    rows = sorted({*range(0, real, 16), 3, *range(tail.start, tail.stop)})
+    at, first, even = torch.tensor(rows), rows.index(tail.start), torch.tensor([j for j, row in enumerate(rows) if row % 16 == 0])
+    o, den = o.cpu().t().float()[at], den.cpu()
 
     def host(dt):  # QK norm and RoPE in ``dt``, the attention in FP32
-        y = C.apply_rope(C.rmsnorm(q[:real].to(BF16).to(dt), qn.to(dt), eps), cos[:real].to(dt), sin[:real].to(dt)).float()
-        return C.attend(y, k.float(), v.float(), keep[None], q_chunk=512).reshape(real, nq * hd)
+        y = C.apply_rope(C.rmsnorm(q[at].to(BF16).to(dt), qn.to(dt), eps), cos[at].to(dt), sin[at].to(dt)).float()
+        return C.attend(y, k.float(), v.float(), keep[None], q_chunk=512).reshape(len(rows), nq * hd)
 
     ref = host(torch.float32)
     rel = lambda y, i=slice(None): float((y[i] - ref[i]).norm() / ref[i].norm())  # noqa: E731
-    core = rel(host(BF16))  # what core's own BF16 rounding costs on these inputs
-    err, spike, last = rel(o), rel(o, 3), rel(o, tail)  # tail: the short last block
+    core = rel(host(BF16), even)  # what core's own BF16 rounding costs on these inputs
+    err, spike, last = rel(o, even), rel(o, rows.index(3)), rel(o, slice(first, None))  # tail: the short last block
     q[n // 2] = peaked(n // 2, 1.0)
     trip = fn(turn(q), *rest)[1].cpu()
     top = 1.1 * core + 2e-3
@@ -908,7 +913,7 @@ class TPEngine:
         kv, U, Ub = self.und_kv[handle]
         self.und_kv.move_to_end(handle)
         N = x.shape[0]
-        Nb = bucket(N, GEN_BUCKETS, GEN_ALIGN, GEN_MAX)
+        Nb = bucket(N, GEN_BUCKETS, GEN_ALIGN, GEN_MAX if _GEN_ATTN is None else GEN_MAX_NKI)
         nki, G = gen_plan(Nb, self.L, _GEN_ATTN is not None, *self.gen_small)
         sampled = nki and Nb > GEN_SAMPLED_MIN
         split = sampled and bool(self.split_w)
