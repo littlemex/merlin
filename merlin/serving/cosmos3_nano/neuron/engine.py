@@ -107,8 +107,9 @@ def _make_gen_attn():
 _GEN_ATTN, _GEN_ATTN_SAMPLED, _GEN_ATTN_OWN, _GEN_MLP = _make_gen_attn() if GEN_ATTN_NKI else (None,) * 4
 # With both flags, the calls that take the sampled kernel keep each token on one rank only: norms, projections, attention
 # queries and MLP run on Nb / tp tokens with the full gen weights. One all-gather of K and V per layer takes the place of the two
-# all-reduces. Costs 13.9 GB more weights per rank at TP=4.
-GEN_SPLIT = GEN_ATTN_NKI and GEN_AR_BF16
+# all-reduces. Costs 13.9 GB more weights per rank at TP=4, about 21 of 24 GB with all shards; COSMOS3_GEN_SPLIT=0 leaves it out where
+# something else needs that memory (the VAE decoder, for example).
+GEN_SPLIT = GEN_ATTN_NKI and GEN_AR_BF16 and os.environ.get("COSMOS3_GEN_SPLIT", "1") == "1"
 
 
 def gen_attn_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int = 1024, Ub: int = 128) -> float:
