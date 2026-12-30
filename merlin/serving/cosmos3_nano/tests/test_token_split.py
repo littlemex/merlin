@@ -141,15 +141,29 @@ def test_split_lengths():
             assert TP * n <= E.bucket(N, E.GEN_BUCKETS, E.GEN_ALIGN, E.GEN_MAX)
 
 
+def test_own_test_rows_at_every_length():
+    """The last block keeps real rows, and the peaked key is a real generated one outside the kernel's sample."""
+    for n in range(516, 4097, 4):
+        first = -(TP * n) % 128 or 128
+        for S in range(first, 2048 + 128, 128):
+            pad, tail, key = E.own_test_rows(n, S, TP)
+            N, stride = TP * n, min(32, TP * n // 128)
+            assert 0 < pad <= 100 and tail.start == (n - 1) // 512 * 512 and tail.start < tail.stop == n - pad
+            assert -(-S // 128) * 128 <= key < S + N - 100  # past the tiles that hold the prompt
+            at = [S + min(a, N - 128 * stride) for a in range(0, N, 128 * stride)]
+            assert not any(a <= key < a + 128 * stride and (key - a) % stride == 0 for a in at)
+
+
 @sim
-def test_own_attention_self_test(monkeypatch):
+@pytest.mark.parametrize("n,S", [(708, 112), (516, 112), (564, 48)])  # last blocks of 196, 4 and 52 queries
+def test_own_attention_self_test(n, S, monkeypatch):
     nki = pytest.importorskip("nki")
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
     from merlin.serving.cosmos3_nano.neuron import gen_attn_own_nki
 
     fn = wrap_nki(nki.jit(gen_attn_own_nki.gen_attn))[2]
-    run = lambda: E.gen_attn_own_self_test(lambda f: f, torch.device("cpu"), 8, 2, 128, 708, 4, 112, 1e-6)  # noqa: E731
+    run = lambda: E.gen_attn_own_self_test(lambda f: f, torch.device("cpu"), 8, 2, 128, n, 4, S, 1e-6)  # noqa: E731
     monkeypatch.setattr(E, "_GEN_ATTN_OWN", fn)
     assert run() < 2e-2
     for broken in (lambda *a: (fn(*a)[0] * 1.05, fn(*a)[1]), lambda *a: (fn(*a)[0], fn(*a)[1].clamp(max=1.0))):

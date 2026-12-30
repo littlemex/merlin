@@ -198,6 +198,17 @@ def _gather(t):
     return fc.all_gather_tensor(t.contiguous(), 0, dist.group.WORLD)
 
 
+def own_test_rows(n: int, S: int, tp: int) -> tuple[int, slice, int]:
+    """For the self-test of the own-query kernel at n queries and S + tp * n keys: how many of the last queries to mask (at most half
+    of the last block of up to 512), the real rows of that block, and a generated key that the kernel's sample does not hold."""
+    N, last = tp * n, (n - 1) // 512 * 512
+    pad = min(100, (n - last) // 2)
+    stride = min(32, N // 128)  # as in gen_attn_own_nki.py: whole 128-key tiles from 0 to S, then every stride-th generated key
+    seen = {a + i for a in range(0, S, 128) for i in range(128)}
+    seen |= {S + min(a, N - 128 * stride) + stride * i for a in range(0, N, 128 * stride) for i in range(128)}
+    return pad, slice(last, n - pad), next(key for key in range(S, S + N - 100) if key not in seen)
+
+
 def gen_attn_own_self_test(comp, dev, nq: int, nkv: int, hd: int, n: int, tp: int, Ub: int, eps: float) -> float:
     """``gen_attn_sampled_self_test`` for the own-query kernel: n raw queries (it does their QK norm and RoPE), all nq / nkv heads,
     Ub + tp * n keys, against FP32 ``core`` math on the host."""
@@ -206,24 +217,26 @@ def gen_attn_own_self_test(comp, dev, nq: int, nkv: int, hd: int, n: int, tp: in
     if eps != 1e-6:
         raise ValueError(f"gen_attn_own_nki.py has rms_norm_eps 1e-6 built in, the config says {eps}")
     g = torch.Generator().manual_seed(0)
-    M, real = Ub + tp * n, n - 100
+    pad, tail, key = own_test_rows(n, Ub, tp)
+    M, real = Ub + tp * n, n - pad
     q = torch.randn(n, nq, hd, generator=g) * torch.logspace(1, -1, n)[:, None, None]  # the kernel divides the norms out
     k, v = (torch.randn(M, nkv, hd, generator=g).to(BF16) for _ in range(2))
     keep = torch.arange(M) < M - 100
     k[~keep], v[~keep] = 7.0, 100.0
+    k[key] *= hd**0.5 / k[key].float().norm(dim=-1, keepdim=True)  # so that the peaks below do not depend on the draw
     f = (torch.arange(n) + 7)[:, None] * C.rope_inv_freq(hd, 1e4)
     cos, sin = (t.repeat(1, 2).to(BF16) for t in (f.cos(), f.sin()))
     # |q| after the QK norm: about 26 sqrt(hd), so a query along a key scores about 300 and a random one at most about 130
     qn = (26 * (0.5 + (torch.arange(hd) * 7 % hd) / hd)).to(BF16)
 
-    key = -(-Ub // 128) * 128 + 5
-
-    def peaked(i, share):  # raw query i that ends up along that key, which is not in the sample (share 1), or partly
+    def peaked(i, share):  # raw query i that ends up along ``key``, which is not in the sample (share 1), or partly
         y = C.apply_rope(k[key:key + 1].float(), cos[i:i + 1].float(), -sin[i:i + 1].float())[0] / qn.float()
         y, e = (t / t.norm(dim=-1, keepdim=True) for t in (y.repeat_interleave(nq // nkv, 0), q[i]))
         return share * y + (1 - share**2) ** 0.5 * e
 
-    q[3], q[n - 1] = peaked(3, 0.6), peaked(n - 1, 1.0)
+    q[3] = peaked(3, 0.5)
+    if pad:
+        q[n - 1] = peaked(n - 1, 1.0)
     turn = lambda t: t.reshape(t.shape[0], -1).t().contiguous().to(BF16).to(dev)  # noqa: E731
     mask = lambda m: torch.where(m, 0.0, MASKED).to(torch.float32)[:, None].to(dev)  # noqa: E731
     rest = (turn(k), v.reshape(M, nkv * hd).to(dev), mask(keep), mask(torch.arange(n) < real), turn(cos), turn(sin), qn.to(dev))
@@ -240,8 +253,7 @@ def gen_attn_own_self_test(comp, dev, nq: int, nkv: int, hd: int, n: int, tp: in
     ref = host(torch.float32)
     rel = lambda y, i=slice(None): float((y[i] - ref[i]).norm() / ref[i].norm())  # noqa: E731
     core = rel(host(BF16))  # what core's own BF16 rounding costs on these inputs
-    tail = slice((n - 1) // 512 * 512, real)  # the short last block
-    err, spike, last = rel(o), rel(o, 3), rel(o, tail)
+    err, spike, last = rel(o), rel(o, 3), rel(o, tail)  # tail: the short last block
     q[n // 2] = peaked(n // 2, 1.0)
     trip = fn(turn(q), *rest)[1].cpu()
     top = 1.1 * core + 2e-3
