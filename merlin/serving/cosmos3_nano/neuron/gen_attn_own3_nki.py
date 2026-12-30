@@ -11,6 +11,11 @@ bias is one value per partition, so only tiles without a masked key are paired. 
 
 W and R are measured: ms per launch of a whole 480p x 93 layer in a row, where the chip's power limit acts: gen_attn_own2_nki 11.14; W 1, R 4: 10.53
 and 10.84; W 2, R 4: 10.79 and 11.05; W 2, R 8: 10.65 and 10.70; W 2, R 0: 11.11.
+
+Above 12288 keys (480p x 189 frames) R is 0, and VectorE adds up to 4 groups in BF16 and then once in FP32: fewer bytes and shorter adds, which leaves it
+time for all row sums. A partial sum that overflows is inf in BF16 as in FP32, so ``den`` still shows it. Measured at 4680 queries x 18816 keys, the kernel
+alone in a row, against R 8 with FP32 adds right before and after: 18.72 for 19.81 and 19.88 ms, 19.74 for 20.04 and 22.02 (the power limit was falling
+there); power times time 6% lower both times.
 """
 
 import math
@@ -29,7 +34,6 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
     GAP = 2  # key tiles between two steps of the next block's QK norm + RoPE
     RANKS = 4
     W = 2  # key tiles per exp and per row sum: 1 or 2
-    R = 8  # every R-th group of W key tiles adds its row sums on TensorE, the others on VectorE
     MARGIN = 65.0  # exponent units above the sampled maximum
 
     def _transpose(dst, src, eye):
@@ -129,8 +133,9 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
         nisa.tensor_scalar(dst=shifted, data=bias, op0=nl.add, operand0=shift)
         return shifted
 
-    def _soft_step(block, i, js, s, shifted, acc, den, tot):
-        """Group i, key tiles js: E = exp(S / sqrt(hd) + shifted bias), straight from PSUM; acc += V_j^T E; den += ones^T E or tot += E."""
+    def _soft_step(block, i, js, s, shifted, acc, den, tot, few):
+        """Group i, key tiles js: E = exp(S / sqrt(hd) + shifted bias), straight from PSUM; acc += V_j^T E; den += ones^T E or tot += E.
+        ``few``: [E of a full group, the bf16 sum of it and of those after it] and one entry more per further group, until tot takes the sum."""
         qn, vh, w = block[2], block[5], len(js)
         e = nl.ndarray((P, w, QT), dtype=bf16, buffer=nl.sbuf)
         # the tiles of a pair have no masked key, so their bias is the same
@@ -140,8 +145,19 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
         if R and i % R == 0:
             for a, j in enumerate(js):
                 nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones, moving=e[:, a, 0:qn], accumulate=(j > 0))
-        else:
+        elif w < W or not FEW:
             nisa.tensor_tensor(dst=tot[:, 0:w, 0:qn], data1=tot[:, 0:w, 0:qn], data2=e[:, :, 0:qn], op=nl.add)
+        elif not few:
+            few.append(e)
+        else:
+            if len(few) == 1:
+                few.append(nl.ndarray((P, W, QT), dtype=bf16, buffer=nl.sbuf))
+            else:
+                few.append(None)
+            nisa.tensor_tensor(dst=few[1][:, :, 0:qn], data1=few[0 if len(few) == 2 else 1][:, :, 0:qn], data2=e[:, :, 0:qn], op=nl.add)
+        if few and (len(few) == FEW or i == len(groups) - 1):
+            nisa.tensor_tensor(dst=tot[:, :, 0:qn], data1=tot[:, :, 0:qn], data2=few[min(1, len(few) - 1)][:, :, 0:qn], op=nl.add)
+            few.clear()
 
     def _soft_finish(block, acc, den, tot, dmax):
         """o^T = acc / den to HBM; dmax [1, 1] = the largest row sum of the block's real queries."""
@@ -190,6 +206,7 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
             den = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # row sums, the same on every partition
             tot = nl.ndarray((P, W, QT), dtype=f32, buffer=nl.sbuf)  # what VectorE adds, per partition
             nisa.memset(dst=tot, value=0.0)
+            few = []
             for i_group, js in enumerate(groups):
                 s = _score(cur, js)
                 for j in js:
@@ -199,7 +216,7 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
                     c = j - lead
                     if nxt is not None and c >= 0 and c % every == 0 and c // every < nc:
                         _max_step(nxt, c // every, _coarse(nxt, c // every), top)
-                _soft_step(cur, i_group, js, s, shifted, acc, den, tot)
+                _soft_step(cur, i_group, js, s, shifted, acc, den, tot, few)
             _soft_finish(cur, acc, den, tot, dmax[:, i % nb:i % nb + 1])
             if i % nb == nb - 1:
                 kv = kvs[i // nb]
@@ -222,6 +239,9 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
     den_max = nl.ndarray((nkv, nb), dtype=f32, buffer=nl.shared_hbm)
     # Two buffers for K and V take 8 M bytes per partition: at most 98 of the 192 KB. Above that one buffer, and every KV head starts anew.
     TWO = 12288
+    # Every R-th group of W key tiles adds its row sums on TensorE, the others on VectorE (R = 0: all of them), there up to FEW full groups in bf16 before
+    # the fp32 sum (0: each group in fp32).
+    R, FEW = (0, 4) if M > TWO else (8, 0)
     ones = nl.ndarray((P, P), dtype=bf16, buffer=nl.sbuf)
     nisa.memset(dst=ones, value=1.0)
     ones32 = nl.ndarray((P, P), dtype=f32, buffer=nl.sbuf)

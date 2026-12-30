@@ -91,6 +91,16 @@ def _fp8(w, a_max=None):
     return quantize(w.ln2, w.wg, w.wu, w.wd, (a_max or float(a.abs().max())) / 448)
 
 
+def test_pack_fp8_mlp():
+    from merlin.serving.cosmos3_nano.neuron.mlp_fp8_nki import pack, unpack
+
+    w = [(t * 100).to(torch.int8).view(torch.uint8) for t in (_weights().wg, _weights().wu, _weights().wd)]
+    wm = pack(*w)
+    assert wm.shape == (F, 3 * H) and all(torch.equal(a, b) for a, b in zip(unpack(wm), w))
+    up, down = wm.reshape(-1)[:2 * F * H].reshape(F, 2 * H), wm.reshape(-1)[2 * F * H:].reshape(H, F)
+    assert up[128 * 3 + 5, H + 128 + 7] == w[1][128 + 5, 128 * 3 + 7] and down[128 + 5, 128 * 6 + 7] == w[2][128 * 6 + 5, 128 + 7]
+
+
 def test_fp8_mlp_host():
     """The quantized arithmetic is close to FP32, uses only values Trainium's e4m3 has, and its input cannot overflow."""
     from merlin.serving.cosmos3_nano.neuron.mlp_fp8_nki import host_mlp
