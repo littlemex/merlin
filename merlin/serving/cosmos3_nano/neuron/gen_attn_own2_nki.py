@@ -66,7 +66,7 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
     # once the returned steps have run.
     def _load(h, q0):
         m = min(QT, n - q0)
-        kh, vh = bufs[h // g // nprog % 2]
+        kh, vh = bufs[h // g // nprog % len(bufs)]
         raw, qh = (nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf) for _ in range(2))
         nisa.dma_copy(dst=raw[:, 0:m], src=qT[h * HD:(h + 1) * HD, q0:q0 + m])
         return (h, q0, m, qh, kh, vh), _norm_rope(qh, raw, m, wq, q0)
@@ -153,7 +153,7 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
         nisa.dma_copy(dst=oT[h * HD:(h + 1) * HD, q0:q0 + qn], src=turned[:, 0:qn])
 
     def _load_kv(kv):
-        kh, vh = bufs[kv // nprog % 2]
+        kh, vh = bufs[kv // nprog % len(bufs)]
         nisa.dma_copy(dst=kh, src=kT[kv * HD:(kv + 1) * HD, 0:M])
         nisa.dma_copy(dst=vh[:, :, 0:HD], src=v.ap(pattern=[[nkv * HD, P], [P * nkv * HD, nk], [1, HD]], offset=kv * HD))
 
@@ -202,6 +202,8 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
     oT = nl.ndarray((nq * HD, n), dtype=bf16, buffer=nl.shared_hbm)
     nb = g * -(-n // QT)  # blocks per KV head
     den = nl.ndarray((nq, n), dtype=f32, buffer=nl.shared_hbm)
+    # Two buffers for K and V take 9 M bytes per partition: at most 110 of the 192 KB. Above that one buffer, and every KV head starts anew.
+    TWO = 12288
     VW = HD + 32  # width of a V tile in SBUF: 128 values, the 1, and room up to the next multiple of 64 bytes
     ones = nl.ndarray((P, P), dtype=bf16, buffer=nl.sbuf)
     nisa.memset(dst=ones, value=1.0)
@@ -236,8 +238,10 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
     cbias = nl.ndarray((P, nc), dtype=f32, buffer=nl.sbuf)
     for i, a in enumerate(starts):
         nisa.dma_copy(dst=cbias[:, i:i + 1], src=kbias.ap(pattern=[[1 if a < ub else STRIDE, P], [1, 1]], offset=a))
-    bufs = [(nl.ndarray((P, M), dtype=bf16, buffer=nl.sbuf), nl.ndarray((P, nk, VW), dtype=bf16, buffer=nl.sbuf)) for _ in range(2)]
+    bufs = [(nl.ndarray((P, M), dtype=bf16, buffer=nl.sbuf), nl.ndarray((P, nk, VW), dtype=bf16, buffer=nl.sbuf)) for _ in range(2 if M <= TWO else 1)]
     for _, vh in bufs:  # stays: the loads write columns 0 .. HD - 1 only
         nisa.memset(dst=vh, value=1.0)
-    _pipeline([kv for kv in range(nkv) if kv % nprog == pid])
+    mine = [kv for kv in range(nkv) if kv % nprog == pid]
+    for kvs in [mine] if len(bufs) == 2 else [[kv] for kv in mine]:
+        _pipeline(kvs)
     return oT, den
