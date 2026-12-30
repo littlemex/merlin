@@ -103,7 +103,9 @@ GEN_SPLIT = GEN_ATTN_NKI and GEN_AR_BF16 and os.environ.get("COSMOS3_GEN_SPLIT",
 # The seven linear layers of the token-split layers in FP8 x FP8 (mlp_fp8_nki.py, linear_fp8_nki.py), for every long call. The value is the directory of nvidia/Cosmos3-Nano-FP8, which gives the
 # calibrated scales of activations; the weights are quantized from the model's own, with one scale per output channel. The full weights of a rank are then
 # held in FP8 only (7 GB instead of 13.9). Opt-in, a trade of accuracy for time.
-GEN_FP8 = os.environ.get("COSMOS3_GEN_FP8", "") if GEN_SPLIT else ""
+GEN_FP8 = os.environ.get("COSMOS3_GEN_FP8", "")
+if GEN_FP8 and not GEN_SPLIT:
+    raise ValueError("COSMOS3_GEN_FP8 needs COSMOS3_GEN_ATTN_NKI=1, COSMOS3_GEN_AR_BF16=1 and the token-split layers (COSMOS3_GEN_SPLIT not 0)")
 
 
 # With COSMOS3_GEN_FP8 the token-split layers take the own-query attention in its faster form (gen_attn_own2_nki.py: same arithmetic, the
@@ -674,6 +676,8 @@ class TPEngine:
         self.und_w = [self._to_dev(load_path(src, cfg, i, UND, BF16, tp, rank)) for i in range(self.L)]
         self.gen_w = [self._to_dev(load_path(src, cfg, i, GEN, BF16, tp, rank)) for i in range(self.L)]
         self.split_w = []  # the shards above stay for all other calls
+        if GEN_FP8 and tp != 4:
+            raise ValueError(f"COSMOS3_GEN_FP8 needs four ranks, not {tp}")
         if GEN_SPLIT and tp == 4:
             from .mlp_nki import EPS
 

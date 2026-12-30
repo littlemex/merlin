@@ -52,3 +52,14 @@ def test_load_path_of_the_gen_tower_in_shards():
         assert set(sw) == set(si) == set(F.QUANT) and si["wq"] == 0.25
         for f in F.QUANT:
             assert _rel(getattr(w, f).float() * sw[f], getattr(ref, f)) < 1e-3, f
+
+
+def test_the_flag_is_refused_without_the_flags_it_needs():
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COSMOS3_")}
+    r = subprocess.run([sys.executable, "-c", "import merlin.serving.cosmos3_nano.neuron.engine"],
+                       env=dict(env, COSMOS3_GEN_FP8="/some/dir"), capture_output=True, text=True)
+    assert r.returncode and "COSMOS3_GEN_FP8 needs" in r.stderr
