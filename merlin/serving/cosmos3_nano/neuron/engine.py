@@ -5,6 +5,8 @@ for both the und and the gen pathway: ~7 GiB BF16) and the same compiled graphs:
 
   und_g   (x [Ub, H], cos, sin, PathW)                      -> x, k, v      causal und layer (prefill)
   gen_g   (x [Nb, H], cos, sin, und_k, und_v, kmask, PathW) -> x            gen layer over [und ; gen] keys
+  gen_smp_g (x, den, cos, ..., PathW)                       -> x, den       gen_g, sampled attention kernel (long calls, opt-in)
+  gen_split_g (x [Nb / tp, H], den, cos, ..., SplitW)       -> x, den       the same on this rank's tokens (long calls, opt-in)
   gen_grp (x, cos, sin, kmask, *(und_k, und_v, PathW) per layer) -> x        GEN_GROUP gen layers, small calls (opt-in)
   dec_g   (x [1, H], cos, sin, pos, k_cache, v_cache, PathW)-> x            und layer, one token, KV cache in place
   head_g  (h [1, H], norm, lm_head shard)                   -> logits [V]   vocab-split head + all-gather
@@ -13,8 +15,9 @@ for both the und and the gen pathway: ~7 GiB BF16) and the same compiled graphs:
 
 One graph per (kind, shape bucket) is compiled once and called for every layer with that layer's weights.
 The only collectives are the FP32 all-reduces after the row-parallel o_proj / down_proj (2 per layer; BF16
-in long gen calls with COSMOS3_GEN_AR_BF16=1) and
-the head's all-gather. Rank 0 drives: it broadcasts each command over the gloo world group and every rank runs
+in long gen calls with COSMOS3_GEN_AR_BF16=1), the head's all-gather, and in token-split long calls (GEN_SPLIT) one
+all-gather of K and V per layer instead of the reduces, one of the prompt's K and V per prompt and one of the tokens at
+the end. Rank 0 drives: it broadcasts each command over the gloo world group and every rank runs
 the same graph sequence, so the in-graph collectives line up.
 
 Diffusion: the und K/V of a prompt are kept on the device under a key (``und`` returns a handle) and every
@@ -25,6 +28,8 @@ from __future__ import annotations
 
 import os
 from collections import OrderedDict, deque
+from functools import partial
+from typing import NamedTuple
 
 import torch
 import torch._dynamo
@@ -53,9 +58,15 @@ DEC_GROUP = 12
 GEN_SMALL = 512
 GEN_GROUP = 12
 GEN_SMALL_NKI = True
+# With COSMOS3_GEN_ATTN_NKI=1, gen calls above GEN_SAMPLED_MIN padded tokens take gen_attn_sampled_nki.py: three
+# matmuls instead of five, correct while every softmax row sum stays <= DEN_LIMIT. ``TPEngine.gen`` checks that and else computes the call
+# again with the exact kernel.
+GEN_SAMPLED_MIN = 2048
+DEN_LIMIT = 1.0e30
 # NRT queues at most ~63 executions per core: wait on the output of the launch LAG back (never the newest), which
 # bounds the queue without draining it (method from glm5_flash's engine). 12 overflowed in ar_prefill.
 LAG = 4
+IN_BUFS = 4  # padded lengths whose input buffers (host) are kept
 
 
 def wait(t) -> None:
@@ -83,16 +94,21 @@ GEN_ATTN_NKI = os.environ.get("COSMOS3_GEN_ATTN_NKI", "0") == "1"
 
 
 def _make_gen_attn():
-    """Built at import time: defining an nki.jit kernel while dynamo traces fails."""
+    """(exact attention, sampled attention, own-query attention, MLP) kernels, built at import time: defining an nki.jit kernel while dynamo traces fails."""
     import nki
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-    from . import gen_attn_nki
+    from . import gen_attn_nki, gen_attn_own_nki, gen_attn_sampled_nki, mlp_nki
 
-    return wrap_nki(nki.jit(gen_attn_nki.gen_attn))[2]
+    fs = (gen_attn_nki.gen_attn, gen_attn_sampled_nki.gen_attn, gen_attn_own_nki.gen_attn, mlp_nki.mlp)
+    return tuple(wrap_nki(nki.jit(f))[2] for f in fs)
 
 
-_GEN_ATTN = _make_gen_attn() if GEN_ATTN_NKI else None
+_GEN_ATTN, _GEN_ATTN_SAMPLED, _GEN_ATTN_OWN, _GEN_MLP = _make_gen_attn() if GEN_ATTN_NKI else (None,) * 4
+# With both flags, the calls that take the sampled kernel keep each token on one rank only: norms, projections, attention
+# queries and MLP run on Nb / tp tokens with the full gen weights. One all-gather of K and V per layer takes the place of the two
+# all-reduces. Costs 13.9 GB more weights per rank at TP=4.
+GEN_SPLIT = GEN_ATTN_NKI and GEN_AR_BF16
 
 
 def gen_attn_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int = 1024, Ub: int = 128) -> float:
@@ -120,6 +136,44 @@ def gen_attn_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int = 1024, Ub:
     return err
 
 
+def gen_attn_sampled_self_test(comp, dev, nq: int, nkv: int, hd: int, N: int, Ub: int) -> float:
+    """The sampled kernel at the shape about to be used, twice, on fixed inputs whose last 100 tokens are padding.
+    1. Rows it must get right (against FP32 ``C.attend`` on the host) without raising the alarm: random ones, one whose
+       largest key lies about 100 above the sampled ones, and a padded one that overflows.
+    2. The overflowing row as a real query: the row-sum output must exceed DEN_LIMIT.
+    Raises on a failure. On "meta" tensors it only traces the graph."""
+    from .gen_attn_nki import MASKED
+
+    g = torch.Generator().manual_seed(0)
+    M, n = Ub + N, N - 100
+    q = torch.randn(N, nq, hd, generator=g).to(BF16)
+    q[: N // 2] *= 30
+    k, v = (torch.randn(M, nkv, hd, generator=g).to(BF16) for _ in range(2))
+    keep = torch.arange(M) < M - 100
+    k[~keep], v[~keep] = 7.0, 100.0
+    peak = k[Ub + 5].repeat_interleave(nq // nkv, 0)  # not in the sample
+    q[3], q[N - 1] = 12 * peak, 40 * peak
+    bias = torch.where(keep, 0.0, MASKED).to(torch.float32)[:, None].to(dev)
+    kT, vd = k.reshape(M, nkv * hd).t().contiguous().to(dev), v.reshape(M, nkv * hd).to(dev)
+    fn = comp(lambda *a: _GEN_ATTN_SAMPLED(*a))
+    run = lambda: fn(q.reshape(N, nq * hd).t().contiguous().to(dev), kT, vd, bias)  # noqa: E731
+    o, den = run()
+    if den.device.type == "meta":
+        return 0.0
+    o, den = o.cpu().t().float()[:n], den.cpu()
+    ref = C.attend(q[:n].float(), k.float(), v.float(), keep[None], q_chunk=1024).reshape(n, nq * hd)
+    err, spike = (float((o[i] - ref[i]).norm() / ref[i].norm()) for i in (slice(None), 3))
+    q[N // 2] = 40 * peak
+    trip = run()[1].cpu()
+    if not (err < 5e-3 and spike < 2e-2 and bool((den <= DEN_LIMIT).all())) or bool((trip <= DEN_LIMIT).all()):
+        msg = (f"sampled gen attention self-test failed at {N} x {M}: relative error {err:.3e} (limit 5e-3), of the "
+               f"peaked row {spike:.3e} (limit 2e-2), largest row sum {float(den.max()):.3e} (limit {DEN_LIMIT:.0e}), "
+               f"with an overflowing row {float(trip.max()):.3e} (must be above it); kernel {o[0, :4].tolist()}, reference {ref[0, :4].tolist()}")
+        print(msg, flush=True)
+        raise RuntimeError(msg)
+    return err
+
+
 def _ar(t):
     import torch.distributed._functional_collectives as fc
 
@@ -135,6 +189,129 @@ def _ar_native(t):
 def gen_ar(nb: int):
     """The all-reduce of a gen layer padded to ``nb`` tokens. Small calls stay FP32: the reduce is not what bounds them."""
     return _ar_native if GEN_AR_BF16 and nb > GEN_SMALL else _ar
+
+
+def _gather(t):
+    """t [n, ...] of every rank -> [tp * n, ...], by rank."""
+    import torch.distributed._functional_collectives as fc
+
+    return fc.all_gather_tensor(t.contiguous(), 0, dist.group.WORLD)
+
+
+def own_test_rows(n: int, S: int, tp: int) -> tuple[int, slice, int, list[int]]:
+    """For the self-test of the own-query kernel at n queries and S + tp * n keys: how many of the last queries to mask (at most half
+    of the last block of up to 512), the real rows of that block, a generated key that the kernel's sample does not hold, and the sample."""
+    N, last = tp * n, (n - 1) // 512 * 512
+    pad = min(100, (n - last) // 2)
+    stride = min(32, N // 128)  # as in gen_attn_own_nki.py: whole 128-key tiles from 0 to S, then every stride-th generated key
+    seen = {a + i for a in range(0, S, 128) for i in range(128)}
+    seen |= {S + min(a, N - 128 * stride) + stride * i for a in range(0, N, 128 * stride) for i in range(128)}
+    return pad, slice(last, n - pad), next(key for key in range(S, S + N - 100) if key not in seen), sorted(seen)
+
+
+def gen_attn_own_self_test(comp, dev, nq: int, nkv: int, hd: int, n: int, tp: int, Ub: int, eps: float) -> float:
+    """``gen_attn_sampled_self_test`` for the own-query kernel: n raw queries (it does their QK norm and RoPE), all nq / nkv heads,
+    Ub + tp * n keys, against FP32 ``core`` math on the host."""
+    from .gen_attn_nki import MASKED
+
+    if eps != 1e-6:
+        raise ValueError(f"gen_attn_own_nki.py has rms_norm_eps 1e-6 built in, the config says {eps}")
+    g = torch.Generator().manual_seed(0)
+    pad, tail, key, sample = own_test_rows(n, Ub, tp)
+    M, real = Ub + tp * n, n - pad
+    q = torch.randn(n, nq, hd, generator=g) * torch.logspace(1, -1, n)[:, None, None]  # the kernel divides the norms out
+    k, v = (torch.randn(M, nkv, hd, generator=g).to(BF16) for _ in range(2))
+    keep = torch.arange(M) < M - 100
+    k[~keep], v[~keep] = 7.0, 100.0
+    k[key] *= hd**0.5 / k[key].float().norm(dim=-1, keepdim=True)  # so that the peaks below do not depend on the draw
+    f = (torch.arange(n) + 7)[:, None] * C.rope_inv_freq(hd, 1e4)
+    cos, sin = (t.repeat(1, 2).to(BF16) for t in (f.cos(), f.sin()))
+    # |q| after the QK norm: about 26 sqrt(hd), so a query along a key scores about 300 and a random one at most about 130
+    qn = (26 * (0.5 + (torch.arange(hd) * 7 % hd) / hd)).to(BF16)
+
+    def peaked(i, share):  # raw query i that ends up along ``key``, which is not in the sample (share 1), or partly
+        y = C.apply_rope(k[key:key + 1].float(), cos[i:i + 1].float(), -sin[i:i + 1].float())[0] / qn.float()
+        y, e = (t / t.norm(dim=-1, keepdim=True) for t in (y.repeat_interleave(nq // nkv, 0), q[i]))
+        return share * y + (1 - share**2) ** 0.5 * e
+
+    # row 3 is safe by construction: per head, the share that puts its score of ``key`` closest to 60 above the largest sampled one
+    # (the alarm is at about 134)
+    sample = torch.tensor([j for j in sample if keep[j]])
+    tries = torch.stack([peaked(3, i / 64) for i in range(65)]).to(BF16).float()  # [65, nq, hd]
+    y = C.apply_rope(C.rmsnorm(tries, qn.float(), eps), cos[3:4].float(), sin[3:4].float())
+    ks = k[torch.cat([torch.tensor([key]), sample])].float().repeat_interleave(nq // nkv, 1)  # [1 + sampled, nq, hd]
+    score = torch.einsum("thd,khd->thk", y, ks) / hd**0.5
+    best = (score[:, :, 0] - score[:, :, 1:].amax(2) - 60).abs().argmin(0)
+    q[3] = tries[best, torch.arange(nq)]
+    if pad:
+        q[n - 1] = peaked(n - 1, 1.0)
+    turn = lambda t: t.reshape(t.shape[0], -1).t().contiguous().to(BF16).to(dev)  # noqa: E731
+    mask = lambda m: torch.where(m, 0.0, MASKED).to(torch.float32)[:, None].to(dev)  # noqa: E731
+    rest = (turn(k), v.reshape(M, nkv * hd).to(dev), mask(keep), mask(torch.arange(n) < real), turn(cos), turn(sin), qn.to(dev))
+    fn = comp(lambda *a: _GEN_ATTN_OWN(*a))
+    o, den = fn(turn(q), *rest)
+    if den.device.type == "meta":
+        return 0.0
+    o, den = o.cpu().t().float()[:real], den.cpu()
+
+    def host(dt):  # QK norm and RoPE in ``dt``, the attention in FP32
+        y = C.apply_rope(C.rmsnorm(q[:real].to(BF16).to(dt), qn.to(dt), eps), cos[:real].to(dt), sin[:real].to(dt)).float()
+        return C.attend(y, k.float(), v.float(), keep[None], q_chunk=512).reshape(real, nq * hd)
+
+    ref = host(torch.float32)
+    rel = lambda y, i=slice(None): float((y[i] - ref[i]).norm() / ref[i].norm())  # noqa: E731
+    core = rel(host(BF16))  # what core's own BF16 rounding costs on these inputs
+    err, spike, last = rel(o), rel(o, 3), rel(o, tail)  # tail: the short last block
+    q[n // 2] = peaked(n // 2, 1.0)
+    trip = fn(turn(q), *rest)[1].cpu()
+    top = 1.1 * core + 2e-3
+    if not (err < top and spike < 5e-2 and last < 2 * top and bool((den <= DEN_LIMIT).all())) or bool((trip <= DEN_LIMIT).all()):
+        msg = (f"own-query gen attention self-test failed at {n} x {M}: relative error {err:.3e} (limit 1.1 x core's {core:.3e} + 2e-3), of "
+               f"the peaked row {spike:.3e} (limit 5e-2), of the last block {last:.3e} (limit twice the first), largest row sum "
+               f"{float(den.max()):.3e} (limit {DEN_LIMIT:.0e}), with an overflowing row {float(trip.max()):.3e} (must be above it); "
+               f"kernel {o[0, :4].tolist()}, reference {ref[0, :4].tolist()}")
+        print(msg, flush=True)
+        raise RuntimeError(msg)
+    return err
+
+
+def split_lengths(N: int, U: int, tp: int) -> tuple[int, int]:
+    """(n, S) of a token-split call with N generated and U prompt tokens: n = N / tp own tokens, rounded up to the multiple of 4 the
+    attention kernel takes, and S >= U prompt rows, which fill the keys up to a multiple of 128: S + tp n = (U + tp n) rounded up."""
+    n = -(-N // (4 * tp)) * 4
+    return n, -(-(U + tp * n) // 128) * 128 - tp * n
+
+
+def split_self_test(comp, dev, rank: int, tp: int, n: int, width: int, ln2, wm, eps: float) -> float:
+    """The two parts a token-split layer adds, at the shapes about to be used: the K/V all-gather of [n, width] must arrive
+    exactly (each rank knows what the others send), and the MLP kernel must agree with FP32 host math on every 16th token.
+    Raises on a failure. On "meta" tensors it only traces the graphs."""
+    from .mlp_nki import unpack_mlp
+
+    def sent(r):
+        return torch.randn(n, width, generator=torch.Generator().manual_seed(1000 + r)).to(BF16)
+
+    msg = []
+    y = comp(lambda t: _gather(t) * 1.0)(sent(rank).to(dev))
+    if y.device.type != "meta":
+        y = y.cpu().reshape(tp, n, width)
+        msg += [f"all-gather: block from rank {r} is wrong, {y[r, 0, :4].tolist()} for {want[0, :4].tolist()}"
+                for r in range(tp) for want in [sent(r)] if not torch.equal(y[r], want)]
+    x = (3 * torch.randn(n, ln2.shape[0], generator=torch.Generator().manual_seed(rank))).to(BF16)
+    y = comp(split_mlp)(x.to(dev), ln2, wm)
+    err = 0.0
+    if y.device.type != "meta":
+        xs, y = x[::16].float(), y.cpu()[::16].float()
+        w = C.PathW(*[None] * 8, *[t.float() for t in unpack_mlp(wm.cpu())])
+        d = C.mlp(C.rmsnorm(xs, ln2.cpu().float(), eps), w)
+        err = float((y - d).norm() / d.norm())
+        if not err < 1e-2:  # NaN fails too
+            msg.append(f"MLP kernel: relative error {err:.3e} (limit 1e-2), {y[0, :4].tolist()} for {d[0, :4].tolist()}")
+    if msg:
+        msg = f"token-split self-test failed on rank {rank} at {n} tokens: " + "; ".join(msg)
+        print(msg, flush=True)
+        raise RuntimeError(msg)
+    return err
 
 
 # ----------------------------------------------------------------------------------------- graph bodies
@@ -155,6 +332,103 @@ def gen_body(x, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn, kn, wo, ln2,
     return C.gen_layer(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar=ar, q_chunk=q_chunk)
 
 
+def gen_sampled_body(x, den, cos, sin, und_k, und_v, kmask, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int,
+                     eps: float, tp: int):
+    """``gen_body`` with the sampled kernel. ``den`` [layers] FP32: the largest softmax row sums of the last layers, newest
+    last; this layer's is shifted in."""
+    top = []
+
+    def kernel(*a):
+        o, d = _GEN_ATTN_SAMPLED(*a)
+        top.append(d.amax().reshape(1))
+        return o
+
+    w = C.PathW(ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd)
+    x = gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, gen_ar(x.shape[0]) if tp > 1 else None, kernel)
+    return x, torch.cat([den[1:], top[0]])
+
+
+class SplitW(NamedTuple):
+    """The gen weights of one layer for a rank that holds whole tokens: all heads and all FFN features."""
+
+    wqkv: torch.Tensor  # [H, tp * (nq + 2 nkv) * hd]: wq of all heads, then wk, then wv; ln1 multiplied into the rows
+    qn: torch.Tensor  # [hd]
+    kn: torch.Tensor  # [hd]
+    wo: torch.Tensor  # [H, H]
+    ln2: torch.Tensor  # [H]
+    wm: torch.Tensor  # [I, 3 H] = mlp_nki.pack_mlp(wg, wu, wd)
+
+    @classmethod
+    def of(cls, shards: list[C.PathW]) -> "SplitW":
+        from .mlp_nki import pack_mlp
+
+        w = shards[0]
+        cat = lambda f, dim: torch.cat([getattr(s, f) for s in shards], dim)  # noqa: E731
+        wqkv = torch.cat([cat(f, 1) for f in ("wq", "wk", "wv")], 1)
+        return cls((wqkv.to(torch.float32) * w.ln1.to(torch.float32)[:, None]).to(wqkv.dtype), w.qn, w.kn, cat("wo", 0), w.ln2,
+                   pack_mlp(cat("wg", 1), cat("wu", 1), cat("wd", 0)))
+
+
+def split_project(x, w: SplitW, kvw: int, eps: float):
+    """Own tokens x [n, H] -> q [n, nq hd], k, v [n, kvw = nkv hd] of all heads; q and k before their norm and RoPE, v final.
+
+    The input norm is r * x * ln1 (r [n, 1]: 1 / rms of each token). ln1 is inside the weight; v takes r after its projection; q and k
+    need none, because their own norm divides it out (up to eps)."""
+    r = torch.rsqrt(x.to(torch.float32).pow(2).mean(-1, keepdim=True) + eps)
+    y = x @ w.wqkv
+    c = y.shape[1] - 2 * kvw
+    return y[:, :c], y[:, c:c + kvw], (y[:, c + kvw:] * r).to(x.dtype)
+
+
+def norm_rope(t, w, cos, sin, eps: float):
+    """QK norm and RoPE of t [n, heads * hd]."""
+    return C.apply_rope(C.rmsnorm(t.reshape(t.shape[0], -1, w.shape[0]), w, eps), cos, sin).reshape(t.shape)
+
+
+def split_mlp(x, ln2, wm, *add):
+    """MLP(norm(x)) of the own tokens with the kernel, plus ``add``, summed in FP32 and rounded once."""
+    y = _GEN_MLP(x.t().contiguous(), ln2, wm)
+    s = (y[0].to(torch.float32) + y[1].to(torch.float32)).t()
+    for t in add:
+        s = s + t.to(torch.float32)
+    return s.to(x.dtype).contiguous()
+
+
+def split_finish(x, o, w: SplitW):
+    """``C.finish_layer`` of the own tokens; o [n, nq hd]: their attention outputs. The residual stream is rounded once per layer
+    instead of twice: x + o_proj is rounded only for the MLP's input."""
+    o = o @ w.wo
+    return split_mlp(x + o, w.ln2, w.wm, x, o)
+
+
+def gen_split_body(x, den, cos, sin, und_k, und_v, kmask, qmask, cosT, sinT, *w, hd: int, eps: float, tp: int):
+    """``gen_sampled_body`` on this rank's tokens x [n, H], with their cos, sin [n, hd] (and transposed) and
+    qmask [n, 1] (kmask's rows; ``split_lengths``). und_k, und_v [S, nkv hd]: all KV heads (``und_all_body``)."""
+    w = SplitW(*w)
+    kvw = und_k.shape[1]
+    q, k, v = split_project(x, w, kvw, eps)
+    kv = _gather(torch.cat([norm_rope(k, w.kn, cos, sin, eps), v], 1))
+    oT, d = _GEN_ATTN_OWN(q.t().contiguous(), torch.cat([und_k, kv[:, :kvw]], 0).t().contiguous(),
+                          torch.cat([und_v, kv[:, kvw:]], 0).contiguous(), kmask, qmask, cosT, sinT, w.qn)
+    return split_finish(x, oT.t(), w), torch.cat([den[1:], d.amax().reshape(1)])
+
+
+def und_all_body(*kv, tp: int, S: int):
+    """This rank's und K and V [Ub, nkv, hd] of some layers -> each [S, tp nkv hd]: the first S rows (zeros, which the key mask
+    hides, after row Ub), the heads of all ranks. One all-gather."""
+    y = torch.stack([t.reshape(t.shape[0], -1)[:S] for t in kv])[None]
+    if y.shape[2] < S:
+        y = torch.cat([y, y.new_zeros(1, y.shape[1], S - y.shape[2], y.shape[3])], 2)
+    y = _gather(y)  # [tp, tensors, S, nkv hd]
+    y = y.permute(1, 2, 0, 3).reshape(len(kv), S, -1)
+    return tuple(y[i] * 1.0 for i in range(len(kv)))
+
+
+def gather_body(x):
+    """Own tokens [n, H] of every rank -> all tokens, the same bits on every rank."""
+    return _gather(x) * 1.0
+
+
 def gen_group_body(x, cos, sin, kmask, *flat, hd: int, eps: float, tp: int, q_chunk: int, nki: bool = False):
     """Consecutive gen layers in one graph (one launch). ``flat``: per layer (und_k, und_v, 11 PathW tensors). Each
     layer consumes its all-reduce outputs before the next collective (TRN2_PITFALLS #1)."""
@@ -171,15 +445,21 @@ def gen_plan(nb: int, layers: int, nki: bool, small_nki: bool = GEN_SMALL_NKI, g
     return small_nki, group if layers % group == 0 else 1
 
 
-def gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar):
-    """``C.gen_layer`` with the attention kernel. kmask here is its FP32 per-key bias [M, 1] (``TPEngine.gen``)."""
-    q, k, v = C.project_qkv(x, w, cos, sin, hd, eps)
+def gen_layer_nki(x, w, cos, sin, hd, eps, und_k, und_v, kmask, ar, kernel=None):
+    """``C.gen_layer`` with the attention kernel. kmask here is its FP32 per-key bias [M, 1] (``TPEngine.gen``).
+    ``kernel``: default the exact one."""
+    o = attn_nki(*C.project_qkv(x, w, cos, sin, hd, eps), und_k, und_v, kmask, kernel or _GEN_ATTN)
+    return C.finish_layer(x, o.t(), w, eps, ar)
+
+
+def attn_nki(q, k, v, und_k, und_v, kmask, kernel):
+    """``kernel`` on q [N, nq, hd] over the keys [und ; gen]; its output is [nq hd, N]."""
+    hd = q.shape[2]
     n, nq, _ = q.shape
     kk, vv = torch.cat([und_k, k], 0), torch.cat([und_v, v], 0)
     m, nkv, _ = kk.shape
-    o = _GEN_ATTN(q.reshape(n, nq * hd).t().contiguous(), kk.reshape(m, nkv * hd).t().contiguous(),
+    return kernel(q.reshape(n, nq * hd).t().contiguous(), kk.reshape(m, nkv * hd).t().contiguous(),
                   vv.reshape(m, nkv * hd).contiguous(), kmask)
-    return C.finish_layer(x, o.t(), w, eps, ar)
 
 
 def dec_body(x, cos, sin, pos, k_cache, v_cache, ln1, wq, wk, wv, qn, kn, wo, ln2, wg, wu, wd, *, hd: int,
@@ -250,9 +530,10 @@ HEAD_TOL = 1e-2
 class TPEngine:
     """One rank's sharded weights, caches and compiled graphs. All ranks call the same methods in order."""
 
+    split_w: list = []  # SplitW per layer: whole-token gen weights for the long calls (GEN_SPLIT)
+
     def __init__(self, model: str, rank: int, tp: int, dev=None, layers: int | None = None, log=print,
                  dec_group: int = DEC_GROUP):
-        from functools import partial
 
         import libtorch_neuronx_lite  # noqa: F401  registers the PrivateUse1 "neuron" device
 
@@ -269,6 +550,15 @@ class TPEngine:
         t = time.time()
         self.und_w = [self._to_dev(load_path(src, cfg, i, UND, BF16, tp, rank)) for i in range(self.L)]
         self.gen_w = [self._to_dev(load_path(src, cfg, i, GEN, BF16, tp, rank)) for i in range(self.L)]
+        self.split_w = []  # the shards above stay for all other calls
+        if GEN_SPLIT and tp == 4:
+            from .mlp_nki import EPS
+
+            assert EPS == cfg.rms_norm_eps, (EPS, cfg.rms_norm_eps)
+            for i, own in enumerate(self.gen_w):
+                w = SplitW.of([load_path(src, cfg, i, GEN, BF16, tp, r) for r in range(tp)])
+                self.split_w.append(SplitW(*[getattr(own, f) if f in ("qn", "kn", "ln2") else t.contiguous().to(self.dev)
+                                             for f, t in zip(w._fields, w)]))
         vs = cfg.vocab_size // tp
         self.lm = src.get_slice("lm_head.weight", 0, rank * vs, (rank + 1) * vs).t().to(BF16).contiguous().to(self.dev)
         self.norm_und = src.get("norm.weight").to(BF16).to(self.dev)
@@ -289,6 +579,9 @@ class TPEngine:
         self.und_g = comp(partial(und_body, **kw))
         # one compiled function per attention path (False: core.attend, True: the kernel)
         self.gen_gs = {n: comp(partial(gen_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
+        self.gen_smp_g = comp(partial(gen_sampled_body, **kw))
+        self.gen_split_g, self.gather_g = comp(partial(gen_split_body, **kw)), comp(gather_body)
+        self.und_all_gs: dict = {}  # prompt rows S -> compiled ``und_all_body``
         self.gen_grp_gs = {n: comp(partial(gen_group_body, **kw, q_chunk=Q_CHUNK, nki=n)) for n in (False, True)}
         self.gen_small = (GEN_SMALL_NKI, GEN_GROUP)
         self.dec_g = comp(partial(dec_body, **kw))
@@ -299,10 +592,18 @@ class TPEngine:
         self.in_g = comp(in_body)
         if GEN_ATTN_NKI:
             self._load_heads(src)
-        self.pred: torch.Tensor | None = None  # [Nb, C] prediction rows of the last gen from patches, on the device
+        # sampled attention: one row sum per layer; the length is the config's, so that graphs do not depend on ``layers``
+        self.den0 = torch.zeros(cfg.num_hidden_layers, dtype=torch.float32).to(self.dev)
+        self._split_ok: set = set()  # (n, S) of ``split_lengths`` that passed the token-split self-test
+        self._comp, self._sampled_ok = comp, set()  # (N, Ub) that passed the self-test
+        self.den_seen, self.reruns = 0.0, 0  # largest row sum of this rank's calls, calls computed again
+        self.pred: torch.Tensor | None = None  # [N padded, C] prediction rows of the last gen from patches, on the device
         self.und_kv: OrderedDict[str, tuple] = OrderedDict()  # handle -> (per-layer [(k, v)], U, Ub)
         self.gen_geom: dict[str, tuple] = {}  # handle -> (N, cos, sin, key mask) on the device
+        # handle -> ((cos, sin), (query mask, cos^T, sin^T), all of the own tokens, und K/V of all heads per layer, key mask)
+        self.split_geom: dict[str, tuple] = {}
         self.ar = None  # AR decode state
+        self.in_bufs: OrderedDict[int, tuple] = OrderedDict()  # padded length -> (``_rows``' host buffer, N)
         self.row0 = torch.zeros(1, dtype=torch.int64).to(self.dev)
         self._pend: deque = deque()
 
@@ -358,6 +659,29 @@ class TPEngine:
         pad = torch.full((n - t.shape[0],) + tuple(t.shape[1:]), value, dtype=t.dtype)
         return torch.cat([t, pad], 0)
 
+    def _rows(self, x: torch.Tensor, Nb: int) -> torch.Tensor:
+        """``in_g``'s input [Nb, C + 2] on the device from the vision rows x [N, C + 1]: a column of ones after the patch,
+        zero rows after N. Written in one pass into a host buffer kept per padded length; every real row is overwritten, and
+        ``.to`` has copied the buffer when it returns. One thread: all ranks do this at the same moment, with more torch
+        threads (17) than CPUs (12), and the slowest rank holds up the first all-reduce (5 to 8 ms against 2)."""
+        N, c = x.shape[0], x.shape[1] - 1
+        host, n = self.in_bufs.pop(Nb, (None, N))
+        threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            if host is None or n != N or host.shape[1] != c + 2:
+                host = torch.zeros(Nb, c + 2, dtype=BF16)
+                host[:N, c] = 1
+            host[:N, :c] = x[:, :c]
+            host[:N, c + 1:] = x[:, c:]
+            out = host.to(self.dev, copy=True)
+        finally:
+            torch.set_num_threads(threads)
+        self.in_bufs[Nb] = (host, N)
+        while len(self.in_bufs) > IN_BUFS:
+            self.in_bufs.popitem(last=False)
+        return out
+
     def und(self, handle: str, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
         """Run the und tower on the prompt (host tensors), keep its per-layer K/V under ``handle``. -> h [U, H]."""
         U = x.shape[0]
@@ -370,9 +694,69 @@ class TPEngine:
             kv.append((k, v))
         self.und_kv[handle] = (kv, U, Ub)
         self.und_kv.move_to_end(handle)
+        self.split_geom.pop(handle, None)
         while len(self.und_kv) > KV_SLOTS:
-            self.gen_geom.pop(self.und_kv.popitem(last=False)[0], None)
+            old = self.und_kv.popitem(last=False)[0]
+            self.gen_geom.pop(old, None)
+            self.split_geom.pop(old, None)
         return xd
+
+    def _sampled_self_test(self, Nb: int, Ub: int) -> None:
+        """Once per shape, before the first layer runs at it: that call compiles its graphs and is never a timed one."""
+        if (Nb, Ub) in self._sampled_ok:
+            return
+        cfg = self.cfg
+        err = gen_attn_sampled_self_test(self._comp, self.dev, cfg.num_attention_heads // self.tp,
+                                         cfg.num_key_value_heads // self.tp, cfg.head_dim, Nb, Ub)
+        self._sampled_ok.add((Nb, Ub))
+        self.log(f"rank {self.rank}: sampled gen attention self-test at {Nb} x {Ub + Nb}: relative error {err:.2e}")
+
+    def _split_self_test(self, n: int, S: int) -> None:
+        if (n, S) in self._split_ok:
+            return
+        w, cfg = self.split_w[0], self.cfg
+        a = gen_attn_own_self_test(self._comp, self.dev, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, n,
+                                   self.tp, S, cfg.rms_norm_eps)
+        m = split_self_test(self._comp, self.dev, self.rank, self.tp, n, 2 * cfg.num_key_value_heads * cfg.head_dim, w.ln2,
+                            w.wm, cfg.rms_norm_eps)
+        self._split_ok.add((n, S))
+        self.log(f"rank {self.rank}: token-split self-test at {n} of {S + self.tp * n} tokens: all-gather exact, relative error of the "
+                 f"attention kernel {a:.2e}, of the MLP kernel {m:.2e}")
+
+    def _split_geometry(self, handle: str, cos, sin, N: int) -> tuple:
+        """``split_geom`` of a handle from the padded host tables of all tokens, N of them real."""
+        from .gen_attn_nki import MASKED
+
+        kv, U, _ = self.und_kv[handle]
+        n, S = split_lengths(N, U, self.tp)
+        keep = torch.zeros(S + self.tp * n, dtype=torch.bool)
+        keep[:U] = True
+        keep[S:S + N] = True
+        kmask = torch.where(keep, 0.0, MASKED).to(torch.float32)[:, None]
+        own = slice(self.rank * n, (self.rank + 1) * n)
+        put = lambda t: t.contiguous().to(self.dev)  # noqa: E731
+        rows = (put(cos[own]), put(sin[own])), (put(kmask[S:][own]), put(cos[own].t()), put(sin[own].t()))
+        if S not in self.und_all_gs:
+            self.und_all_gs[S] = self._comp(partial(und_all_body, tp=self.tp, S=S))
+        group, flat = GEN_GROUP if self.L % GEN_GROUP == 0 else 1, []
+        for i in range(0, self.L, group):
+            flat += self._throttle(self.und_all_gs[S](*[t for pair in kv[i:i + group] for t in pair]))
+        return (*rows, list(zip(flat[::2], flat[1::2])), kmask.to(self.dev))
+
+    def _sampled_failed(self, den: torch.Tensor) -> bool:
+        """Did any softmax row sum of this call exceed DEN_LIMIT (or is NaN) on any rank? The ranks agree on the
+        answer before anyone branches: they hold different heads or queries, and must run the same collectives next."""
+        d = den.cpu()
+        bad = ~(d <= DEN_LIMIT)
+        self.den_seen = max(self.den_seen, float(d.max()))
+        flag = torch.tensor([int(bad.any())], dtype=torch.int32)
+        if self.tp > 1:
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        if bad.any():
+            layers = (bad.nonzero()[:, 0] - len(d) + self.L).tolist()
+            print(f"rank {self.rank}: sampled gen attention overflowed in layers {layers}; computing the call again "
+                  "with the exact kernel", flush=True)
+        return bool(flag.item())
 
     def gen(self, handle: str, x: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None,
             t_emb: torch.Tensor | None = None) -> torch.Tensor:
@@ -386,6 +770,8 @@ class TPEngine:
         N = x.shape[0]
         Nb = bucket(N, GEN_BUCKETS, GEN_ALIGN, GEN_MAX)
         nki, G = gen_plan(Nb, self.L, _GEN_ATTN is not None, *self.gen_small)
+        sampled = nki and Nb > GEN_SAMPLED_MIN
+        split = sampled and bool(self.split_w)
         if cos is not None:
             kmask = torch.zeros(Ub + Nb, dtype=torch.bool)
             kmask[:U] = True
@@ -394,28 +780,58 @@ class TPEngine:
                 from .gen_attn_nki import MASKED
 
                 kmask = torch.where(kmask, 0.0, MASKED).to(torch.float32)[:, None]
-            self.gen_geom[handle] = (N, self._pad(cos, Nb, 1.0).to(self.dev), self._pad(sin, Nb).to(self.dev),
-                                     kmask.to(self.dev))
+            cos, sin = self._pad(cos, Nb, 1.0), self._pad(sin, Nb)
+            self.gen_geom[handle] = (N, cos.to(self.dev), sin.to(self.dev), kmask.to(self.dev))
+            self.split_geom.pop(handle, None)
+            if split:
+                self.split_geom[handle] = self._split_geometry(handle, cos, sin, N)
         n0, cd, sd, md = self.gen_geom[handle]
         assert n0 == N, (n0, N)
-        if t_emb is None:
-            xd = self._pad(x.to(BF16), Nb).to(self.dev)
-        else:
-            c = x.shape[1] - 1
-            p = self._pad(torch.cat([x[:, :c], torch.ones(N, 1, dtype=BF16), x[:, c:]], 1), Nb).to(self.dev)
-            td = t_emb.to(self.dev)
-            xd = self._throttle(self.in_g(p, td, *self.in_dev))
-            self._check("proj_in", xd, self._in_host, p, td)
+        td = None if t_emb is None else t_emb.to(self.dev)
+
+        def embed(x, n):  # some rows of the call's input, padded to n
+            if td is None:
+                return self._pad(x.to(BF16), n).to(self.dev)
+            p = self._rows(x, n)
+            h = self._throttle(self.in_g(p, td, *self.in_dev))
+            self._check("proj_in", h, self._in_host, p, td)
+            return h
+
+        n, S = split_lengths(N, U, self.tp)
+        xd = embed(x[self.rank * n:(self.rank + 1) * n], n) if split else embed(x, Nb)
+        pred = None
         if G > 1:
             for g in range(0, self.L, G):
                 flat = [t for i in range(g, g + G) for t in (*kv[i], *self.gen_w[i])]
                 xd = self._throttle(self.gen_grp_gs[nki](xd, cd, sd, md, *flat))
         else:
-            gen_g = self.gen_gs[nki]
-            for w, (k, v) in zip(self.gen_w, kv):
-                xd = self._throttle(gen_g(xd, cd, sd, k, v, md, *w))
+            def layers(xd):
+                for w, (k, v) in zip(self.gen_w, kv):
+                    xd = self._throttle(self.gen_gs[nki](xd, cd, sd, k, v, md, *w))
+                return xd
+
+            if sampled:
+                x0, den = xd, self.den0
+                if split:
+                    self._split_self_test(n, S)
+                    rope, own, kv_all, ms = self.split_geom[handle]
+                    for w, (k, v) in zip(self.split_w, kv_all):
+                        xd, den = self._throttle(self.gen_split_g(xd, den, *rope, k, v, ms, *own, *w))
+                    xd = self._throttle(self.gather_g(xd))
+                else:
+                    self._sampled_self_test(Nb, Ub)
+                    for w, (k, v) in zip(self.gen_w, kv):
+                        xd, den = self._throttle(self.gen_smp_g(xd, den, cd, sd, k, v, md, *w))
+                if t_emb is not None:  # queued before the check, so that the device does not wait for the host
+                    pred = self._throttle(self.out_g(xd, *self.out_dev))
+                # on "meta" (compiling ahead) there is no value to read: trace the fallback too
+                if den.device.type == "meta" or self._sampled_failed(den):
+                    self.reruns += 1
+                    xd, pred = layers(embed(x, Nb) if split else x0), None
+            else:
+                xd = layers(xd)
         if t_emb is not None:
-            self.pred = self._throttle(self.out_g(xd, *self.out_dev))
+            self.pred = self._throttle(self.out_g(xd, *self.out_dev)) if pred is None else pred
             self._check("proj_out", self.pred, self._out_host, xd)
             return xd[:N]
         return xd.cpu()[:N]
