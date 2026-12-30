@@ -42,3 +42,20 @@ Found during the Cosmos3-Nano bring-up on `trn2.3xlarge` (TP=4 over 4 LNC=2 logi
 
 8. **Splitting 93-frame gen calls by tokens over the ranks** (one K/V all-gather instead of two all-reduces per layer):
    37.8 ms per layer against 26.8 ms split by heads / FFN features. About 12 ms of the difference is not explained.
+   It pays since the attention kernel takes one rank's queries against the keys of all (`neuron/gen_attn_own_nki.py`,
+   `gen_split_body`, 93-frame calls), with the MLP in its own kernel (`neuron/mlp_nki.py`). Compiler matmuls alone took
+   back most of the gain: o_proj + norm + MLP on 2368 tokens with four weight shards ran in 8.0 ms, against about 6.8 ms
+   for 9472 tokens with one shard.
+
+9. **Per-token activation scales in an FP8 gen MLP gain nothing.** Host, one real 93-frame call, mean relative error of the MLP's
+   output over the 36 layers: NVIDIA's recipe (one scale per tensor) 0.0458, one weight scale per output channel 0.0452, per-token
+   activation scales on top 0.0452 (`tests/host_fp8_mlp.py`). `neuron/mlp_fp8_nki.py` therefore has one activation scale per layer.
+
+10. **Giving up V's weakest direction per KV head to carry the attention row sums** (one matmul less per key tile): chosen from the weights,
+   it costs 1.8% / 2.5% / 15.4% of the attention output in layers 0 / 6 / 12 of a 93-frame call; chosen from the call's own V still 4.7% in
+   layer 12. `neuron/gen_attn_own2_nki.py` gets the row sums exactly: the softmax weights are stationary, V and a column of ones move.
+
+11. **One softmax shift per block of 512 queries for every layer** (`neuron/gen_attn_own3_nki.py`). FP32 on the host, one real 93-frame call: a row
+   sum needs at most 60 exponent units above the block's lowest maximum in 33 of the 35 layers looked at (0 to 34), but 205 in layer 30 and 1167 in layer 32; the
+   alarm is at 134. Shifts per 256, 128 or 64 queries do not help there (205 / 205 / 192 and 1167 / 1167 / 1161). So the engine gives a layer that
+   overflows the kernel with a shift per query (`engine.switch_layers`).
