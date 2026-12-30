@@ -290,16 +290,20 @@ def gen_attn_own_self_test(comp, dev, nq: int, nkv: int, hd: int, n: int, tp: in
     o, den = fn(turn(q), *rest)
     if den.device.type == "meta":
         return 0.0
-    o, den = o.cpu().t().float()[:real], den.cpu()
+    # The host computes every 16th row, the peaked one and the whole last block; all rows would take minutes at 480p x 189 frames. The
+    # overall error is that of every 16th row alone, so that each block of up to 512 counts by its size.
+    rows = sorted({*range(0, real, 16), 3, *range(tail.start, tail.stop)})
+    at, first, even = torch.tensor(rows), rows.index(tail.start), torch.tensor([j for j, row in enumerate(rows) if row % 16 == 0])
+    o, den = o.cpu().t().float()[at], den.cpu()
 
     def host(dt):  # QK norm and RoPE in ``dt``, the attention in FP32
-        y = C.apply_rope(C.rmsnorm(q[:real].to(BF16).to(dt), qn.to(dt), eps), cos[:real].to(dt), sin[:real].to(dt)).float()
-        return C.attend(y, k.float(), v.float(), keep[None], q_chunk=512).reshape(real, nq * hd)
+        y = C.apply_rope(C.rmsnorm(q[at].to(BF16).to(dt), qn.to(dt), eps), cos[at].to(dt), sin[at].to(dt)).float()
+        return C.attend(y, k.float(), v.float(), keep[None], q_chunk=512).reshape(len(rows), nq * hd)
 
     ref = host(torch.float32)
     rel = lambda y, i=slice(None): float((y[i] - ref[i]).norm() / ref[i].norm())  # noqa: E731
-    core = rel(host(BF16))  # what core's own BF16 rounding costs on these inputs
-    err, spike, last = rel(o), rel(o, 3), rel(o, tail)  # tail: the short last block
+    core = rel(host(BF16), even)  # what core's own BF16 rounding costs on these inputs
+    err, spike, last = rel(o, even), rel(o, rows.index(3)), rel(o, slice(first, None))  # tail: the short last block
     q[n // 2] = peaked(n // 2, 1.0)
     trip = fn(turn(q), *rest)[1].cpu()
     top = 1.1 * core + 2e-3
