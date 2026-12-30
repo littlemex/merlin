@@ -66,6 +66,13 @@ def _main(rank, world, args):
                     r[f"rel_vs_{name}"] = float((lat.float() - ref).norm() / ref.norm())
             log("E2E " + json.dumps({k: round(v, 5) if isinstance(v, float) else v for k, v in r.items()}))
             report.setdefault("runs", []).append(r)
+        if args.out and os.environ.get("COSMOS3_VAE_NEURON", "0") == "1":
+            # The first decode of a size builds the decoder and loads its graphs. That is start-up work of a server, like the
+            # transformer's first call above, and not part of the timed request.
+            t = time.perf_counter()
+            pipe.vae.decode(torch.zeros_like(out.video))
+            report["vae_ready_s"] = time.perf_counter() - t
+            log(f"VAE decoder ready in {report['vae_ready_s']:.1f} s")
         if args.out:
             shim.calls.clear()
             decode, times = pipe.vae.decode, []
