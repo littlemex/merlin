@@ -1,11 +1,15 @@
 """``mlp_nki.mlp`` with FP8 weights and FP8 activations: TensorE's double_row mode contracts 256 rows per instruction, and half the weight bytes stream past.
 
-``mlp(xT, lnh, wm, sm)`` -> yT [2, H, n] bf16; with x = xT^T,
+``mlp(xT, res, lnh, wm, sm)`` -> res + y^T [H, n] fp32; with x = xT^T,
 
-    h = q8(x * rsqrt(mean(x^2) + eps) * lnh),   a = q8(clamp(silu(h @ wg * sg) * (h @ wu * su))),   (yT[0] + yT[1])^T = a @ wd * sd
+    h = q8(x * rsqrt(mean(x^2) + eps) * lnh),   a = q8(clamp(silu(h @ wg * sg) * (h @ wu * su))),   y = a @ wd * sd
 
-xT [H, n] bf16; lnh [H] fp32 = ln2 * s_h; wm [F, 3 H] uint8 = ``pack_mlp`` of E4M3 bytes in Trainium's range (up to 240; uint8 because the compiler
+xT [H, n] bf16; res [H, n] fp32, the residual stream; lnh [H] fp32 = ln2 * s_h; wm [F, 3 H] uint8 = ``pack_mlp`` of E4M3 bytes in Trainium's range (up to 240; uint8 because the compiler
 refuses torch's float8_e4m3fn beside its own, NCC_EOCP001); sm [2 F + H] fp32 = (sg, su, sd), one per output channel. ``quantize`` makes the last three.
+
+Each of the two programs computes half of the FFN features, so each has a partial sum of every output block. It sends the other one those of the
+blocks that one owns (a half of H) through HBM, rounded to bf16, and adds both partial sums and the stream for its own. One barrier per pass, on
+GpSimd, which has nothing else to do; the final sums of a pass run behind the matmuls of the next one.
 
 Scales. The matmuls sum in PSUM without a scale, so each activation has one scale per layer and each weight one per output channel; the latter are operands
 of instructions that are there anyway. h: |x| * rsqrt(mean(x^2)) <= sqrt(H), so s_h = 240 / (sqrt(H) max|ln2|) can never overflow. silu * up: the
@@ -54,7 +58,7 @@ def host_mlp(x, lnh, wm, sm, eps: float = EPS):
     return a @ wd * sd
 
 
-def mlp(xT, lnh, wm, sm):
+def mlp(xT, res, lnh, wm, sm):
     P, TW, GR, EPS_, TOP_ = 128, 512, 4, 1e-6, 240.0  # GR: feature blocks per PSUM accumulation of the down product
     f32, bf16, fp8, DR = nl.float32, nl.bfloat16, nl.float8_e4m3, nisa.matmul_perf_mode.double_row
 
@@ -103,14 +107,27 @@ def mlp(xT, lnh, wm, sm):
                 nisa.nc_matmul(dst=y, stationary=w[:, i:i + 2, h * P:(h + 1) * P], moving=acts[:, i:i + 2, 0:n], accumulate=(i > 0), perf_mode=DR)
             nisa.tensor_tensor(dst=acc[:, h, :], data1=acc[:, h, :], data2=y, op=nl.add)
 
-    def _pass(half, t0, n):
+    def _finish(h, mine, t0, n):
+        """Output block h (own): stream + (this program's partial sum + the other's)."""
+        other = nl.ndarray((P, n), dtype=bf16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=other, src=part[h * P:(h + 1) * P, t0:t0 + n])
+        x = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=x, src=res[h * P:(h + 1) * P, t0:t0 + n])
+        y = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=y, data1=mine, data2=other, op=nl.add)
+        nisa.tensor_tensor(dst=y, data1=x, data2=y, op=nl.add)
+        nisa.dma_copy(dst=out[h * P:(h + 1) * P, t0:t0 + n], src=y)
+
+    def _pass(t0, n, todo):
+        """One pass of tokens. ``todo``: the final sums of the pass before, spread over this one. Returns its own."""
         x = nl.ndarray((P, nh, n), dtype=bf16, buffer=nl.sbuf)
         nisa.dma_copy(dst=x, src=xT.ap(pattern=[[N, P], [P * N, nh], [1, n]], offset=t0))
         hT = _norm(x, n)
         acc = nl.ndarray((P, nh, n), dtype=f32, buffer=nl.sbuf)
         nisa.memset(dst=acc, value=0.0)
         prev = None
-        for f0 in range(half * nf // 2, (half + 1) * nf // 2, GR):
+        groups = range(pid * nf // 2, (pid + 1) * nf // 2, GR)
+        for j, f0 in enumerate(groups):
             w = _load_down(f0)
             acts = nl.ndarray((P, GR, (n + 15) // 16 * 16), dtype=fp8, buffer=nl.sbuf)
             for i in range(GR):
@@ -118,11 +135,19 @@ def mlp(xT, lnh, wm, sm):
             if prev is not None:
                 _down(acc, *prev, n)
             prev = (acts, w)
+            for step in todo[len(todo) * j // len(groups):len(todo) * (j + 1) // len(groups)]:
+                step()
         _down(acc, *prev, n)
-        for h in range(nh):
-            out = nl.ndarray((P, n), dtype=bf16, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=out, data=acc[:, h, :], op0=nl.multiply, operand0=sd[:, h:h + 1])
-            nisa.dma_copy(dst=yT[half, h * P:(h + 1) * P, t0:t0 + n], src=out)
+        first = pid * nh // 2
+        for h in range(nh // 2 - first, nh - first):  # the other program's blocks
+            y = nl.ndarray((P, n), dtype=bf16, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=y, data=acc[:, h, :], op0=nl.multiply, operand0=sd[:, h:h + 1])
+            nisa.dma_copy(dst=part[h * P:(h + 1) * P, t0:t0 + n], src=y)
+        nisa.core_barrier(data=part, cores=(0, 1))
+        mine = nl.ndarray((P, nh // 2, n), dtype=bf16, buffer=nl.sbuf)
+        for i in range(nh // 2):
+            nisa.tensor_scalar(dst=mine[:, i, :], data=acc[:, first + i, :], op0=nl.multiply, operand0=sd[:, first + i:first + i + 1])
+        return [lambda i=i: _finish(first + i, mine[:, i, :], t0, n) for i in range(nh // 2)]
 
     if wm.dtype != fp8:
         wm = wm.view(fp8)
@@ -131,8 +156,10 @@ def mlp(xT, lnh, wm, sm):
     nh, nf = H // P, F // P
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     pid = nl.program_id(0) if nl.program_ndim() else 0
-    assert nprog <= 2 and H % (2 * P) == 0 and F % (2 * GR * P) == 0 and tuple(wm.shape) == (F, 3 * H) and tuple(sm.shape) == (2 * F + H,), (wm.shape, sm.shape)
-    yT = nl.ndarray((2, H, N), dtype=bf16, buffer=nl.shared_hbm)
+    assert nprog == 2 and tuple(res.shape) == (H, N) and res.dtype == f32, (nprog, res.shape)
+    assert H % (2 * P) == 0 and F % (2 * GR * P) == 0 and tuple(wm.shape) == (F, 3 * H) and tuple(sm.shape) == (2 * F + H,), (wm.shape, sm.shape)
+    out = nl.ndarray((H, N), dtype=f32, buffer=nl.shared_hbm)
+    part = nl.ndarray((H, N), dtype=bf16, buffer=nl.shared_hbm)
     ln = nl.ndarray((P, nh), dtype=f32, buffer=nl.sbuf)
     nisa.dma_copy(dst=ln, src=lnh.ap(pattern=[[1, P], [P, nh]], offset=0))
     sgu = nl.ndarray((P, 2 * nf), dtype=f32, buffer=nl.sbuf)
@@ -141,7 +168,9 @@ def mlp(xT, lnh, wm, sm):
     nisa.dma_copy(dst=sd, src=sm.ap(pattern=[[1, P], [P, nh]], offset=2 * F))
     ones = nl.ndarray((P, P), dtype=f32, buffer=nl.sbuf)
     nisa.memset(dst=ones, value=1.0)
-    for half in ((pid,) if nprog == 2 else (0, 1)):
-        for t0 in range(0, N, TW):
-            _pass(half, t0, min(TW, N - t0))
-    return yT
+    todo = []
+    for t0 in range(0, N, TW):
+        todo = _pass(t0, min(TW, N - t0), todo)
+    for step in todo:
+        step()
+    return out

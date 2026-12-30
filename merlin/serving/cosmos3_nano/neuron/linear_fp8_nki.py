@@ -1,12 +1,16 @@
 """FP8 x FP8 linear layers of a token-split long gen call (q / k / v behind the input norm, and o_proj) as one NKI kernel.
 
-``linear(xT, ln, w, s)`` -> yT [out, n] bf16:
+``linear(xT, by, w, s)`` has two forms, chosen by ``by``. The residual stream comes in and goes out in fp32, so the graph around the kernel has no
+cast, slice or sum of it left:
 
-    ln [H]:  y = (x * r * ln) @ (w * s), r = 1 / rms(x) of each token   (input RMSNorm and projection)
-    ln [1]:  y = x @ (w * s)                                            (o_proj; ln is not read)
+    by [H] bf16 = ln:      xT [H, n] fp32 is the stream, x its rounding to bf16; y = (x * r * ln) @ (w * s), r = 1 / rms(x) of each token
+                           -> yT[:H], yT[H:] bf16                        (input RMSNorm and q / k / v: q, then k and v)
+    by [out, n] fp32 = res: xT [H, n] bf16; y = x @ (w * s) rounded to bf16, p = res + y^T
+                           -> p [out, n] fp32, p rounded to bf16         (o_proj: the new stream, and the MLP's input)
 
-xT [H, n] bf16, feature-major like the attention kernel's queries and output, so nothing is transposed around it. w: uint8 bytes of
-``pack_linear``'s FP8 weights, one scale s [out] fp32 per output channel. H is a multiple of 256, out of 128 and at least 256, n of 4.
+All feature-major like the attention kernel's queries and output, so nothing is transposed around it. w: uint8 bytes of
+``pack_linear``'s FP8 weights, one scale s [out] fp32 per output channel. H is a multiple of 256, out of 128 and at least 256 (first form:
+more than H), n of 4.
 
 TensorE's double_row mode contracts 256 rows per instruction if both operands are FP8; the rows of an operand must be a multiple of 16
 bytes apart. Activations: per token one power-of-two scale A = 2^ceil(log2(max |x ln| / 240)), so nothing saturates
@@ -38,8 +42,8 @@ def unpack_linear(w):
     return w.reshape(F // 128, 128, H // 128, 128).permute(2, 1, 0, 3).reshape(H, F).contiguous()
 
 
-def linear(xT, ln, w, s):
-    P, TW, EPS_, FP8_MAX = 128, 512, 1e-6, 240.0
+def linear(xT, by, w, s):
+    P, TW, LD, EPS_, FP8_MAX = 128, 512, 8, 1e-6, 240.0  # LD: feature blocks per load of the fp32 stream
     f32, bf16, fp8, i32 = nl.float32, nl.bfloat16, nl.float8_e4m3, nl.int32
     DR = nisa.matmul_perf_mode.double_row
 
@@ -50,12 +54,21 @@ def linear(xT, ln, w, s):
     def _prepare(t0, n):
         """(xq [128, nh, n] fp8, back [128, n] fp32, steps): x ln / A, and A (times r) on every partition, once the steps have run in order."""
         x = nl.ndarray((P, nh, n), dtype=bf16, buffer=nl.sbuf)
-        nisa.dma_copy(dst=x, src=xT.ap(pattern=[[N, P], [P * N, nh], [1, n]], offset=t0))
+        if not norm:
+            nisa.dma_copy(dst=x, src=xT.ap(pattern=[[N, P], [P * N, nh], [1, n]], offset=t0))
         np_ = (n + P - 1) // P * P
         top = nl.ndarray((P, np_), dtype=bf16, buffer=nl.sbuf)
         xq = nl.ndarray((P, nh, (n + 15) // 16 * 16), dtype=fp8, buffer=nl.sbuf)
         back, inv = (nl.ndarray((P, np_), dtype=f32, buffer=nl.sbuf) for _ in range(2))
         sq = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf) if norm else None
+
+        def load(h0):
+            """The stream's next LD feature blocks, rounded to bf16."""
+            m = min(LD, nh - h0)
+            wide = nl.ndarray((P, m, n), dtype=f32, buffer=nl.sbuf)
+            nisa.dma_copy(dst=wide, src=xT.ap(pattern=[[N, P], [P * N, m], [1, n]], offset=h0 * P * N + t0))
+            for h in range(m):
+                nisa.tensor_copy(dst=x[:, h0 + h, :], src=wide[:, h, :])
 
         def look(h):
             a = nl.ndarray((P, n), dtype=bf16, buffer=nl.sbuf)
@@ -106,33 +119,54 @@ def linear(xT, ln, w, s):
             else:
                 nisa.tensor_tensor(dst=xq[:, h, 0:n], data1=x[:, h, :], data2=inv[:, 0:n], op=nl.multiply)
 
-        steps = [lambda h=h: look(h) for h in range(nh)] + [lambda c=c: scale(c) for c in range(0, n, P)]
+        steps = []
+        for h in range(nh):
+            if norm and h % LD == 0:
+                steps.append(lambda h=h: load(h))
+            steps.append(lambda h=h: look(h))
+        steps += [lambda c=c: scale(c) for c in range(0, n, P)]
         return xq, back, steps + ([rms] if norm else []) + [lambda h=h: quantize(h) for h in range(nh)]
 
-    def _load(b):
+    def _load(b, t0, n):
+        """Weights of output block b, and the stream it is added to."""
         t = nl.ndarray((P, nh, P), dtype=fp8, buffer=nl.sbuf)
         nisa.dma_copy(dst=t, src=w[b * P:(b + 1) * P, :])
-        return t
+        if norm:
+            return t, None
+        res = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=res, src=by[b * P:(b + 1) * P, t0:t0 + n])
+        return t, res
 
-    def _block(b, wb, xq, back, t0, n):
+    def _block(b, wb, res, xq, back, t0, n):
         """Output block b of the tokens t0 .. t0 + n."""
         y = nl.ndarray((P, n), dtype=f32, buffer=nl.psum)
         for h in range(0, nh, 2):
             nisa.nc_matmul(dst=y, stationary=wb[:, h:h + 2, :], moving=xq[:, h:h + 2, 0:n], accumulate=(h > 0), perf_mode=DR)
         out = nl.ndarray((P, n), dtype=bf16, buffer=nl.sbuf)
         nisa.scalar_tensor_tensor(dst=out, data=y, op0=nl.multiply, operand0=sc[:, b:b + 1], op1=nl.multiply, operand1=back[:, 0:n])
-        nisa.dma_copy(dst=yT[b * P:(b + 1) * P, t0:t0 + n], src=out)
+        if norm:
+            dst, b = (out0, b) if b < nh else (out1, b - nh)
+            nisa.dma_copy(dst=dst[b * P:(b + 1) * P, t0:t0 + n], src=out)
+            return
+        p = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=p, data1=res, data2=out, op=nl.add)
+        nisa.dma_copy(dst=out0[b * P:(b + 1) * P, t0:t0 + n], src=p)
+        p16 = nl.ndarray((P, n), dtype=bf16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=p16, src=p)
+        nisa.dma_copy(dst=out1[b * P:(b + 1) * P, t0:t0 + n], src=p16)
 
     if w.dtype != fp8:
         w = w.view(fp8)  # comes as uint8: the compiler refuses torch's float8_e4m3fn beside it (NCC_EOCP001)
     H, N = xT.shape
     F = w.shape[0]
     nh, nf = H // P, F // P
-    norm = ln.shape[0] == H
+    norm = len(by.shape) == 1
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     pid = nl.program_id(0) if nl.program_ndim() else 0
     assert nprog <= 2 and H % (2 * P) == 0 and F % P == 0 and F > P and w.shape[1] == H and s.shape[0] == F, (xT.shape, w.shape, s.shape)
-    yT = nl.ndarray((F, N), dtype=bf16, buffer=nl.shared_hbm)
+    assert (F > H and tuple(by.shape) == (H,) and xT.dtype == f32) if norm else (tuple(by.shape) == (F, N) and by.dtype == f32), (by.shape, xT.dtype)
+    out0 = nl.ndarray((H if norm else F, N), dtype=bf16 if norm else f32, buffer=nl.shared_hbm)
+    out1 = nl.ndarray((F - H if norm else F, N), dtype=bf16, buffer=nl.shared_hbm)
     ones = nl.ndarray((P, P), dtype=f32, buffer=nl.sbuf)
     nisa.memset(dst=ones, value=1.0)
     eye = nl.ndarray((P, P), dtype=bf16, buffer=nl.sbuf)
@@ -144,7 +178,7 @@ def linear(xT, ln, w, s):
         eps = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
         nisa.memset(dst=eps, value=EPS_)
         ln16 = nl.ndarray((P, nh), dtype=bf16, buffer=nl.sbuf)
-        nisa.dma_copy(dst=ln16, src=ln.ap(pattern=[[1, P], [P, nh]], offset=0))
+        nisa.dma_copy(dst=ln16, src=by.ap(pattern=[[1, P], [P, nh]], offset=0))
         lnc = nl.ndarray((P, nh), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=lnc, src=ln16)
     mine = [b for b in range(nf) if b * nprog // nf == pid] if nprog == 2 else list(range(nf))
@@ -152,19 +186,20 @@ def linear(xT, ln, w, s):
     xq, back, steps = _prepare(*passes[0])
     for step in steps:
         step()
-    wb = _load(mine[0])
+    wb, res = _load(mine[0], *passes[0])
     for i, (t0, n) in enumerate(passes):
         last = i + 1 == len(passes)
         xq1, back1, steps = (None, None, []) if last else _prepare(*passes[i + 1])
         done = 0
         for j, b in enumerate(mine):
             nxt = mine[(j + 1) % len(mine)]
-            wn = None if last and j + 1 == len(mine) else _load(nxt)
-            _block(b, wb, xq, back, t0, n)
+            end = j + 1 == len(mine)
+            wn, rn = (None, None) if last and end else _load(nxt, *passes[i + end])
+            _block(b, wb, res, xq, back, t0, n)
             upto = -(-len(steps) * (j + 1) // max(1, len(mine) - 1))  # all done one block before the pass ends
             while done < min(upto, len(steps)):
                 steps[done]()
                 done += 1
-            wb = wn
+            wb, res = wn, rn
         xq, back = xq1, back1
-    return yT
+    return out0, out1

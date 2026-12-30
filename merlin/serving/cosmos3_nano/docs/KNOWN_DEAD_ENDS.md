@@ -54,3 +54,8 @@ Found during the Cosmos3-Nano bring-up on `trn2.3xlarge` (TP=4 over 4 LNC=2 logi
 10. **Giving up V's weakest direction per KV head to carry the attention row sums** (one matmul less per key tile): chosen from the weights,
    it costs 1.8% / 2.5% / 15.4% of the attention output in layers 0 / 6 / 12 of a 93-frame call; chosen from the call's own V still 4.7% in
    layer 12. `neuron/gen_attn_own2_nki.py` gets the row sums exactly: the softmax weights are stationary, V and a column of ones move.
+
+11. **One softmax shift per block of 512 queries for every layer** (`neuron/gen_attn_own3_nki.py`). FP32 on the host, one real 93-frame call: a row
+   sum needs at most 60 exponent units above the block's lowest maximum in 33 of the 35 layers looked at (0 to 34), but 205 in layer 30 and 1167 in layer 32; the
+   alarm is at 134. Shifts per 256, 128 or 64 queries do not help there (205 / 205 / 192 and 1167 / 1167 / 1161). So the engine gives a layer that
+   overflows the kernel with a shift per query (`engine.switch_layers`).
