@@ -94,19 +94,24 @@ def test_cache_key_covers_helpers_and_constants():
 @pytest.mark.parametrize("den,rerun", [([1.0, 2.0], False), ([1.0, 1e30], False), ([1e31, 1.0], True),
                                        ([float("inf"), 1.0], True), ([float("nan"), 1.0], True)])
 def test_gen_reruns_the_whole_call_from_the_kept_input(monkeypatch, den, rerun):
-    """Fake layers: the sampled one adds 1 and reports ``den``, the exact one adds 10."""
+    """Fake layers: the sampled one adds 1 and reports ``den``, the exact one adds 10. The exact
+    layer is launched once more at the first call of the shape, so that its graph is there before an overflow needs it."""
     pytest.importorskip("nki")  # gen takes the mask constant from the kernel's module
+    launches = []
     monkeypatch.setattr(E, "_GEN_ATTN", object())
     monkeypatch.setattr(E, "GEN_SAMPLED_MIN", 2048)
     e = object.__new__(E.TPEngine)
     e.__dict__.update(dev=torch.device("cpu"), L=2, tp=1, rank=0, gen_small=(True, 12), gen_w=[(0,), (1,)], gen_geom={}, split_geom={}, split_w=[],
                       und_kv=E.OrderedDict(h=([(None, None)] * 2, 4, 128)), den0=torch.zeros(2), den_seen=0.0, reruns=0,
                       _pend=E.deque(), _sampled_self_test=lambda *a: None, pred=None, log=print,
-                      gen_gs={True: lambda x, *a: x + 10},
+                      gen_gs={True: lambda x, *a: (launches.append(1), x + 10)[1]}, _fallback_ok=set(),
                       gen_smp_g=lambda x, d, cos, sin, k, v, m, i: (x + 1, torch.cat([d[1:], torch.tensor([den[i]])])))
     rope = torch.zeros(2300, 4)
     out = e.gen("h", torch.zeros(2300, 8), rope, rope)
     assert out.shape == (2300, 8) and bool((out == (20 if rerun else 2)).all()) and e.reruns == int(rerun)
+    assert len(launches) == 1 + 2 * rerun
+    e.gen("h", torch.zeros(2300, 8), rope, rope)
+    assert len(launches) == 1 + 4 * rerun  # once per shape
 
 
 def test_flag_is_combined_before_the_branch(monkeypatch):
