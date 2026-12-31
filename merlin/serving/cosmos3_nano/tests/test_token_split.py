@@ -136,6 +136,18 @@ def test_fp8_mlp_kernel(n, a_max, monkeypatch):
     assert float((y[3] - d[3]).norm() / d[3].norm()) < 1e-2
 
 
+@sim
+@pytest.mark.parametrize("n", [836, 1028, 1540])  # one group with a short pass; one pass, then such a group; two groups
+def test_fp8_mlp_kernel_groups_passes_exactly(n):
+    """Two passes per weight load give bit for bit what a call for each pass gives."""
+    q = _fp8(_weights(BF16))
+    g = torch.Generator().manual_seed(n)
+    x, res = (3 * torch.randn(H, n, generator=g)).to(BF16), torch.randn(H, n, generator=g)
+    k = E._make_mlp8()
+    alone = [k(x[:, i:i + 512].contiguous(), res[:, i:i + 512].contiguous(), *q) for i in range(0, n, 512)]
+    assert torch.equal(k(x, res, *q), torch.cat(alone, 1))
+
+
 def _host_linear(xT, by, w, s):  # linear_fp8_nki.linear's contract
     from merlin.serving.cosmos3_nano.model.fp8 import FP8, matmul_x8
     from merlin.serving.cosmos3_nano.neuron.linear_fp8_nki import unpack_linear
@@ -247,17 +259,19 @@ def test_split_lengths():
             assert TP * n <= E.bucket(N, E.GEN_BUCKETS, E.GEN_ALIGN, E.GEN_MAX)
 
 
-def test_own_test_rows_at_every_length():
+@pytest.mark.parametrize("own3", [False, True])
+def test_own_test_rows_at_every_length(own3):
     """The last block keeps real rows, and the peaked key is a real generated one outside the kernel's sample."""
     for n in range(516, 4097, 4):
         first = -(TP * n) % 128 or 128
         for S in range(first, 2048 + 128, 128):
-            pad, tail, key, sample = E.own_test_rows(n, S, TP)
-            N, stride = TP * n, min(32, TP * n // 128)
+            pad, tail, key, sample = E.own_test_rows(n, S, TP, own3)
+            N = TP * n
+            stride = N // 128 if own3 else min(32, N // 128)
             assert 0 < pad <= 100 and tail.start == (n - 1) // 512 * 512 and tail.start < tail.stop == n - pad
             assert -(-S // 128) * 128 <= key < S + N - 100  # past the tiles that hold the prompt
-            at = [S + min(a, N - 128 * stride) for a in range(0, N, 128 * stride)]
-            assert key not in sample and len(sample) >= 256
+            at = [S + min(a, N - 128 * stride) for a in ([0] if own3 else range(0, N, 128 * stride))]
+            assert key not in sample and len(sample) >= (240 if own3 else 256)  # own3's window has a few keys in common with the prompt tiles
             assert not any(a <= key < a + 128 * stride and (key - a) % stride == 0 for a in at)
 
 

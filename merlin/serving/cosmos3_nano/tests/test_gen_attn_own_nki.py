@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import os
+import sys
 
 import pytest
 
@@ -15,13 +17,31 @@ BF16 = torch.bfloat16
 LIMIT = 1.0e30
 
 
+def _with(module, old, new, tmp_path):
+    """``module`` with ``old`` replaced by ``new`` in its source."""
+    text = open(module.__file__).read()
+    assert text.count(old) == 1
+    path = tmp_path / "changed_nki.py"
+    path.write_text(text.replace(old, new))
+    spec = importlib.util.spec_from_file_location("changed_nki", path)
+    m = importlib.util.module_from_spec(spec)
+    sys.modules["changed_nki"] = m
+    spec.loader.exec_module(m)
+    return m
+
+
 @pytest.mark.skipif(os.environ.get("NKI_SIMULATOR") != "1", reason="needs NKI_SIMULATOR=1")
-@pytest.mark.parametrize("name", ["gen_attn_own_nki", "gen_attn_own2_nki", "gen_attn_own3_nki"])
-@pytest.mark.parametrize("n,pad,nkv,ub", [(576, 0, 4, 128), (608, 40, 2, 128), (256, 9, 2, 128), (548, 0, 2, 112), (516, 3, 2, 240)])
-def test_matches_attend_and_tells_an_overflow(n, pad, nkv, ub, name):
+@pytest.mark.parametrize("n,pad,nkv,ub,name", [
+    *((*x, name) for name in ("gen_attn_own_nki", "gen_attn_own2_nki", "gen_attn_own3_nki")
+      for x in ((576, 0, 4, 128), (608, 40, 2, 128), (256, 9, 2, 128), (548, 0, 2, 112), (516, 3, 2, 240))),
+    *((*x, "gen_attn_own3_nki long") for x in ((608, 40, 2, 128), (548, 0, 2, 112), (516, 3, 2, 240)))])
+def test_matches_attend_and_tells_an_overflow(n, pad, nkv, ub, name, tmp_path):
     nki = pytest.importorskip("nki")
     hop = pytest.importorskip("libtorch_neuronx_lite.nki.nki_hop")
+    name, *long = name.split()
     G = importlib.import_module("merlin.serving.cosmos3_nano.neuron." + name)
+    if long:  # its form for more than 12288 keys, which is too slow to simulate at such a size
+        G = _with(G, "TWO = 12288", "TWO = 0", tmp_path)
     two = name == "gen_attn_own2_nki"  # one row sum per query
 
     N, nq = 4 * n, 4 * nkv

@@ -17,8 +17,10 @@ bytes apart. Activations: per token one power-of-two scale A = 2^ceil(log2(max |
 (``model/fp8.quant_rows``), and one rounding, of x * ln / A. One accumulation has no scale inside; A, r and s come in with the
 single VectorE pass that empties PSUM.
 
-Two programs, each half of the output blocks, so there are no partial sums. Tokens go in passes of 512, the widest moving side of a matmul;
-the weights stream past once per pass. Largest value, norm and quantization of the next pass run behind the matmuls of the current one.
+Two programs, each half of the output blocks, so there are no partial sums. Tokens go in passes of 512, the widest moving side of a matmul, and
+the passes in groups of two (an odd one first and alone); the weights stream past once per group. Largest value, norm and quantization of the next
+group run behind the matmuls of the current one, its passes one after the other through one input buffer. Live in SBUF at H = 4096, KB per
+partition: activations 2 x 2 x 16, input 32, stream load 16, weights 2 x 4, sums and temporaries about 25: about 145 of 192.
 
 ``accumulate`` is set on every matmul, and helpers and constants are nested in the entry function, for the reasons given in
 gen_attn_nki.py. Trainium's e4m3 ends at 240.
@@ -51,11 +53,9 @@ def linear(xT, by, w, s):
         """dst [128, 128] (PSUM) = src^T, bit exact."""
         nisa.nc_matmul(dst=dst, stationary=src, moving=eye, is_transpose=True, accumulate=False)
 
-    def _prepare(t0, n):
-        """(xq [128, nh, n] fp8, back [128, n] fp32, steps): x ln / A, and A (times r) on every partition, once the steps have run in order."""
-        x = nl.ndarray((P, nh, n), dtype=bf16, buffer=nl.sbuf)
-        if not norm:
-            nisa.dma_copy(dst=x, src=xT.ap(pattern=[[N, P], [P * N, nh], [1, n]], offset=t0))
+    def _prepare(t0, n, x):
+        """(xq [128, nh, n] fp8, back [128, n] fp32, steps): x ln / A, and A (times r) on every partition, once the steps have run in order. ``x``: room
+        for the input."""
         np_ = (n + P - 1) // P * P
         top = nl.ndarray((P, np_), dtype=bf16, buffer=nl.sbuf)
         xq = nl.ndarray((P, nh, (n + 15) // 16 * 16), dtype=fp8, buffer=nl.sbuf)
@@ -63,23 +63,27 @@ def linear(xT, by, w, s):
         sq = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf) if norm else None
 
         def load(h0):
-            """The stream's next LD feature blocks, rounded to bf16."""
+            """The input's next LD feature blocks, the stream's rounded to bf16."""
             m = min(LD, nh - h0)
+            src = xT.ap(pattern=[[N, P], [P * N, m], [1, n]], offset=h0 * P * N + t0)
+            if not norm:
+                nisa.dma_copy(dst=x[:, h0:h0 + m, 0:n], src=src)
+                return
             wide = nl.ndarray((P, m, n), dtype=f32, buffer=nl.sbuf)
-            nisa.dma_copy(dst=wide, src=xT.ap(pattern=[[N, P], [P * N, m], [1, n]], offset=h0 * P * N + t0))
+            nisa.dma_copy(dst=wide, src=src)
             for h in range(m):
-                nisa.tensor_copy(dst=x[:, h0 + h, :], src=wide[:, h, :])
+                nisa.tensor_copy(dst=x[:, h0 + h, 0:n], src=wide[:, h, :])
 
         def look(h):
             a = nl.ndarray((P, n), dtype=bf16, buffer=nl.sbuf)
-            nisa.activation(dst=a, op=nl.abs, data=x[:, h, :], scale=lnc[:, h:h + 1] if norm else 1.0)
+            nisa.activation(dst=a, op=nl.abs, data=x[:, h, 0:n], scale=lnc[:, h:h + 1] if norm else 1.0)
             if h == 0:
                 nisa.tensor_copy(dst=top[:, 0:n], src=a)
             else:
                 nisa.tensor_tensor(dst=top[:, 0:n], data1=top[:, 0:n], data2=a, op=nl.maximum)
             if norm:
                 b = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf)
-                nisa.activation(dst=b, op=nl.square, data=x[:, h, :])
+                nisa.activation(dst=b, op=nl.square, data=x[:, h, 0:n])
                 if h == 0:
                     nisa.tensor_copy(dst=sq, src=b)
                 else:
@@ -114,34 +118,54 @@ def linear(xT, by, w, s):
 
         def quantize(h):
             if norm:
-                nisa.scalar_tensor_tensor(dst=xq[:, h, 0:n], data=x[:, h, :], op0=nl.multiply, operand0=lnc[:, h:h + 1],
+                nisa.scalar_tensor_tensor(dst=xq[:, h, 0:n], data=x[:, h, 0:n], op0=nl.multiply, operand0=lnc[:, h:h + 1],
                                           op1=nl.multiply, operand1=inv[:, 0:n])
             else:
-                nisa.tensor_tensor(dst=xq[:, h, 0:n], data1=x[:, h, :], data2=inv[:, 0:n], op=nl.multiply)
+                nisa.tensor_tensor(dst=xq[:, h, 0:n], data1=x[:, h, 0:n], data2=inv[:, 0:n], op=nl.multiply)
 
         steps = []
         for h in range(nh):
-            if norm and h % LD == 0:
+            if h % LD == 0:
                 steps.append(lambda h=h: load(h))
             steps.append(lambda h=h: look(h))
         steps += [lambda c=c: scale(c) for c in range(0, n, P)]
         return xq, back, steps + ([rms] if norm else []) + [lambda h=h: quantize(h) for h in range(nh)]
 
-    def _load(b, t0, n):
-        """Weights of output block b, and the stream it is added to."""
+    def _prepare_group(group):
+        """([(xq, back) of each pass], steps). The passes share one x and take turns; the second one's first load follows the first one's last use of
+        that part of x."""
+        x = nl.ndarray((P, nh, max(n for _, n in group)), dtype=bf16, buffer=nl.sbuf)
+        ins, steps = [], []
+        for t0, n in group:
+            xq, back, own = _prepare(t0, n, x)
+            ins.append((xq, back))
+            if steps:
+                steps.insert(len(steps) - nh + min(LD, nh), own.pop(0))
+            steps += own
+        return ins, steps
+
+    def _load(b, group):
+        """Weights of output block b, and the stream it is added to for each pass."""
         t = nl.ndarray((P, nh, P), dtype=fp8, buffer=nl.sbuf)
         nisa.dma_copy(dst=t, src=w[b * P:(b + 1) * P, :])
         if norm:
-            return t, None
-        res = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=res, src=by[b * P:(b + 1) * P, t0:t0 + n])
-        return t, res
+            return t, [None] * len(group)
+        ress = [nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf) for _, n in group]
+        for res, (t0, n) in zip(ress, group):
+            nisa.dma_copy(dst=res, src=by[b * P:(b + 1) * P, t0:t0 + n])
+        return t, ress
 
-    def _block(b, wb, res, xq, back, t0, n):
-        """Output block b of the tokens t0 .. t0 + n."""
-        y = nl.ndarray((P, n), dtype=f32, buffer=nl.psum)
+    def _block(b, wb, ress, ins, group):
+        """Output block b of the group's tokens."""
+        ys = [nl.ndarray((P, n), dtype=f32, buffer=nl.psum) for _, n in group]
         for h in range(0, nh, 2):
-            nisa.nc_matmul(dst=y, stationary=wb[:, h:h + 2, :], moving=xq[:, h:h + 2, 0:n], accumulate=(h > 0), perf_mode=DR)
+            for y, (xq, _), (_, n) in zip(ys, ins, group):
+                nisa.nc_matmul(dst=y, stationary=wb[:, h:h + 2, :], moving=xq[:, h:h + 2, 0:n], accumulate=(h > 0), perf_mode=DR)
+        for y, res, (_, back), (t0, n) in zip(ys, ress, ins, group):
+            _store(b, y, res, back, t0, n)
+
+    def _store(b, y, res, back, t0, n):
+        """Output block b of the tokens t0 .. t0 + n from its sums y."""
         out = nl.ndarray((P, n), dtype=bf16, buffer=nl.sbuf)
         nisa.scalar_tensor_tensor(dst=out, data=y, op0=nl.multiply, operand0=sc[:, b:b + 1], op1=nl.multiply, operand1=back[:, 0:n])
         if norm:
@@ -183,23 +207,25 @@ def linear(xT, by, w, s):
         nisa.tensor_copy(dst=lnc, src=ln16)
     mine = [b for b in range(nf) if b * nprog // nf == pid] if nprog == 2 else list(range(nf))
     passes = [(t0, min(TW, N - t0)) for t0 in range(0, N, TW)]
-    xq, back, steps = _prepare(*passes[0])
+    odd = len(passes) % 2
+    groups = [passes[:1]] * odd + [passes[i:i + 2] for i in range(odd, len(passes), 2)]
+    ins, steps = _prepare_group(groups[0])
     for step in steps:
         step()
-    wb, res = _load(mine[0], *passes[0])
-    for i, (t0, n) in enumerate(passes):
-        last = i + 1 == len(passes)
-        xq1, back1, steps = (None, None, []) if last else _prepare(*passes[i + 1])
+    wb, ress = _load(mine[0], groups[0])
+    for i, group in enumerate(groups):
+        last = i + 1 == len(groups)
+        ins1, steps = (None, []) if last else _prepare_group(groups[i + 1])
         done = 0
         for j, b in enumerate(mine):
             nxt = mine[(j + 1) % len(mine)]
             end = j + 1 == len(mine)
-            wn, rn = (None, None) if last and end else _load(nxt, *passes[i + end])
-            _block(b, wb, res, xq, back, t0, n)
-            upto = -(-len(steps) * (j + 1) // max(1, len(mine) - 1))  # all done one block before the pass ends
+            wn, rn = (None, None) if last and end else _load(nxt, groups[i + end])
+            _block(b, wb, ress, ins, group)
+            upto = -(-len(steps) * (j + 1) // max(1, len(mine) - 1))  # all done one block before the group ends
             while done < min(upto, len(steps)):
                 steps[done]()
                 done += 1
-            wb, res = wn, rn
-        xq, back = xq1, back1
+            wb, ress = wn, rn
+        ins = ins1
     return out0, out1

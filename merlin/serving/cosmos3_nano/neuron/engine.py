@@ -109,7 +109,7 @@ GEN_FP8 = os.environ.get("COSMOS3_GEN_FP8", "") if GEN_SPLIT else ""
 
 
 # With COSMOS3_GEN_FP8 the token-split layers take the own-query attention in its faster form (gen_attn_own3_nki.py: same result up to rounding,
-# most row sums on VectorE, one softmax shift per block of 512 queries).
+# row sums on VectorE, one softmax shift per block of 512 queries).
 def _make_gen_attn():
     """(exact attention, sampled attention, own-query attention, MLP) kernels, built at import time: defining an nki.jit kernel while dynamo traces fails."""
     import nki
@@ -264,14 +264,16 @@ def _gather(t):
     return fc.all_gather_tensor(t.contiguous(), 0, dist.group.WORLD)
 
 
-def own_test_rows(n: int, S: int, tp: int) -> tuple[int, slice, int, list[int]]:
+def own_test_rows(n: int, S: int, tp: int, own3: bool = False) -> tuple[int, slice, int, list[int]]:
     """For the self-test of the own-query kernel at n queries and S + tp * n keys: how many of the last queries to mask (at most half
-    of the last block of up to 512), the real rows of that block, a generated key that the kernel's sample does not hold, and the sample."""
+    of the last block of up to 512), the real rows of that block, a generated key that the kernel's sample does not hold, and the sample.
+    ``own3``: for gen_attn_own3_nki.py, which samples 128 generated keys only."""
     N, last = tp * n, (n - 1) // 512 * 512
     pad = min(100, (n - last) // 2)
-    stride = min(32, N // 128)  # as in gen_attn_own_nki.py: whole 128-key tiles from 0 to S, then every stride-th generated key
+    # as in the kernels: whole 128-key tiles from 0 to S, then every stride-th generated key
+    stride = N // 128 if own3 else min(32, N // 128)
     seen = {a + i for a in range(0, S, 128) for i in range(128)}
-    seen |= {S + min(a, N - 128 * stride) + stride * i for a in range(0, N, 128 * stride) for i in range(128)}
+    seen |= {S + min(a, N - 128 * stride) + stride * i for a in range(0, N - 128 * stride + 1 if own3 else N, 128 * stride) for i in range(128)}
     return pad, slice(last, n - pad), next(key for key in range(S, S + N - 100) if key not in seen), sorted(seen)
 
 
@@ -283,7 +285,7 @@ def gen_attn_own_self_test(comp, dev, nq: int, nkv: int, hd: int, n: int, tp: in
     if eps != 1e-6:
         raise ValueError(f"gen_attn_own_nki.py has rms_norm_eps 1e-6 built in, the config says {eps}")
     g = torch.Generator().manual_seed(0)
-    pad, tail, key, sample = own_test_rows(n, Ub, tp)
+    pad, tail, key, sample = own_test_rows(n, Ub, tp, own3=kernel is None and bool(GEN_FP8))
     M, real = Ub + tp * n, n - pad
     q = torch.randn(n, nq, hd, generator=g) * torch.logspace(1, -1, n)[:, None, None]  # the kernel divides the norms out
     k, v = (torch.randn(M, nkv, hd, generator=g).to(BF16) for _ in range(2))
