@@ -59,3 +59,17 @@ Found during the Cosmos3-Nano bring-up on `trn2.3xlarge` (TP=4 over 4 LNC=2 logi
    sum needs at most 60 exponent units above the block's lowest maximum in 33 of the 35 layers looked at (0 to 34), but 205 in layer 30 and 1167 in layer 32; the
    alarm is at 134. Shifts per 256, 128 or 64 queries do not help there (205 / 205 / 192 and 1167 / 1167 / 1161). So the engine gives a layer that
    overflows the kernel with a shift per query (`engine.switch_layers`).
+
+12. **Saving memory traffic in the long gen calls.** On a busy chip the power budget sets the time, so energy per call counts (driver's power reading times time per
+   launch). Loops of single matmuls: all-zero operands take 60% less energy than real ones, so most of it goes with the values that move. HBM reads are 5 to 7% of the
+   FP8 MLP's energy and about 0.2% of the attention's; loading the stationary operand is about 1%. One weight load per 1024 tokens instead of 512 saves
+   2.2 to 2.5% of the MLP (`neuron/mlp_fp8_nki.py` does it). Sharing one K or V register load between two query blocks saves about 1% of the attention: not done.
+
+13. **The conditional and the unconditional call in one launch.** The kernels read the weights once per pass of tokens, not once per launch: the FP8 MLP takes
+   the same energy per token at 2340 and at 4680 tokens. Estimated from that, not built.
+
+14. **Ordering the tokens so that neighbours are alike** (fewer bit flips in the moving operands): in layer 0, the only one looked at, it changes the flips
+   by 0.2% or less, except in the softmax weights (2.3% at best).
+
+15. **Host work of one clip beside the denoising of the next.** Settled 480p x 93-frame clips took 35.3 s with it and 35.0 s without (one series): under an averaged power
+   budget the chip makes up for its pauses.

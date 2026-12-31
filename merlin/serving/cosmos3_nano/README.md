@@ -180,6 +180,39 @@ python -m merlin.serving.cosmos3_nano.neuron.generate --model $M --height 480 --
 The fixtures load the pipeline with `enable_safety_checker=False`: `cosmos_guardrail` is not installed on this
 host, and the latent fixtures never reach the video screen. A served deployment should run NVIDIA's guardrail.
 
+## Opt-in: faster video calls, FP8
+
+All flags are off by default.
+
+| flag | effect | needs |
+|---|---|---|
+| `COSMOS3_GEN_ATTN_NKI=1` | NKI attention in the generator's layers; vision heads on the device | |
+| `COSMOS3_GEN_AR_BF16=1` | all-reduces in BF16; with the flag above, video calls split their tokens over the ranks | |
+| `COSMOS3_GEN_FP8=<dir>` | q, k, v, o, gate, up and down of every generator layer in FP8, weights and inputs, for calls above 2048 tokens (videos). `<dir>`: a download of `nvidia/Cosmos3-Nano-FP8` | both flags above and four ranks (the four logical cores of one chip), else an error |
+
+```bash
+export COSMOS3_GEN_ATTN_NKI=1 COSMOS3_GEN_AR_BF16=1 COSMOS3_GEN_FP8=~/weights/Cosmos3-Nano-FP8
+python -m merlin.serving.cosmos3_nano.neuron.generate --model $M --height 480 --width 832 --frames 93 --out out.mp4
+```
+
+FP8 trades accuracy for time. 480p x 93 frames, two captured transformer calls; error = relative L2 distance from FP32:
+
+| | conditional call | unconditional call |
+|---|---|---|
+| BF16, both flags, without the token split | 0.0138 | 0.0145 |
+| FP8 | 0.0178 | 0.0175 |
+| NVIDIA's FP8 recipe, simulated in FP32 | 0.0171 | 0.0173 |
+
+A whole request (35 steps, with the VAE decode on the chip, which is a separate change) took 47 s in BF16 and 30 s in FP8. Attention, norms and softmax are not in FP8; images and text run the same code as
+without the flag. `--model` stays the BF16 checkpoint: the weights are quantized from it at load, and the FP8 checkpoint only gives the input scale of `down`.
+
+- The first call of a new shape compiles its kernels and tests them: 1 to 3 minutes, less with a filled compile cache.
+- A layer whose softmax row sums come near an overflow moves to a slower attention kernel until the process ends (rank 0 prints it). So the same seed can give
+  slightly different output after other requests.
+- **Time videos under steady load.** On our chip a 480p x 93-frame clip in FP8 took 28.6 s after a rest and 33.2 s after seven minutes without a pause (four runs).
+  `/sys/class/neuron_device/neuron0/stats/hardware/power/utilization_raw` then averages 100%, and `neuron_core*/stats/hardware/ham_throttle/throttle` names power as the reason.
+  Gains measured in the first seconds can shrink or vanish under load.
+
 ## Status against issue #44
 
 - [x] M1: self-contained reference of the MoT backbone (both towers, unified 3D mRoPE, two_way attention,
