@@ -1,7 +1,6 @@
 """``gen_attn_own_nki.gen_attn`` (read it first) with two matmuls per key tile, not three: K_j Q^T and V_j^T E, 512 moving columns each.
 
-The third one there, ones^T E for the row sums, goes to VectorE for most key tiles: tot += E, and a matmul at the end of the block sums tot over
-the partitions. Every R-th group of W key tiles keeps the matmul, which balances the two engines (R = 0: none does).
+The third one there, ones^T E for the row sums, goes to VectorE: tot += E, and one matmul at the end of the block sums tot over the partitions.
 
 VectorE has room for that because the softmax shift is one per block of up to 512 queries, not one per query: a constant, so it goes into the
 exp's bias and no add per key tile is needed. Every query is divided by its own row sum, so a common shift cancels. It is that of the query
@@ -9,13 +8,11 @@ with the smallest sampled maximum: that one keeps its e^-65, the others sit high
 taken from the room below the alarm (``den``). One exp and one add serve W = 2 key tiles, which saves their fixed cost per instruction; the exp's
 bias is one value per partition, so only tiles without a masked key are paired. BF16 E and V, FP32 sums, as there. Same arguments, same outputs.
 
-W and R are measured: ms per launch of a whole 480p x 93 layer in a row, where the chip's power limit acts: gen_attn_own2_nki 11.14; W 1, R 4: 10.53
-and 10.84; W 2, R 4: 10.79 and 11.05; W 2, R 8: 10.65 and 10.70; W 2, R 0: 11.11.
-
-Above 12288 keys (480p x 189 frames) R is 0, and VectorE adds up to 4 groups in BF16 and then once in FP32: fewer bytes and shorter adds, which leaves it
-time for all row sums. A partial sum that overflows is inf in BF16 as in FP32, so ``den`` still shows it. Measured at 4680 queries x 18816 keys, the kernel
-alone in a row, against R 8 with FP32 adds right before and after: 18.72 for 19.81 and 19.88 ms, 19.74 for 20.04 and 22.02 (the power limit was falling
-there); power times time 6% lower both times.
+VectorE adds FEW groups of W key tiles in BF16 and then once in FP32: fewer bytes and shorter adds, which leaves it time for all row sums. A partial sum that
+overflows is inf in BF16 as in FP32, so ``den`` still shows it. FEW is 4 above 12288 keys (480p x 189 frames) and 2 below, where the error has less room:
+BF16 sums of flat rows come out slightly too small, half as much with 2. Against row sums partly on TensorE and FP32 adds, power times time was 6% lower
+with FEW 4 at 4680 queries x 18816 keys. Then, with FEW 2 at 2340 x 9472, one sampled window of generated keys and one row-sum matmul per block at both sizes: 8% and
+2.5% lower, the two alternating with the version before in one job.
 """
 
 import math
@@ -112,29 +109,31 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
         """The exp's bias of every key for this block, [128, nk] fp32: the key's mask - (m + MARGIN), m the smallest over the block's queries of
         the largest sampled score (rounded to bf16 for the transposes; one value for all keys, so the softmax is unchanged)."""
         qn = block[2]
-        out = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
+        tiles = -(-qn // P)
         tb = nl.ndarray((P, QT), dtype=bf16, buffer=nl.sbuf)
         nisa.tensor_copy(dst=tb[:, 0:qn], src=top[:, 0:qn])
         if qn % P:  # the transposes take whole 128 x 128 tiles
-            nisa.memset(dst=tb[:, qn:qn + P - qn % P], value=0.0)
-        for c in range(0, qn, P):
+            nisa.memset(dst=tb[:, qn:tiles * P], value=-MASKED)  # never the smallest
+        cols = nl.ndarray((P, tiles), dtype=bf16, buffer=nl.sbuf)  # [p, c]: the maximum of query 128 c + p
+        for c in range(tiles):
             t = nl.ndarray((P, P), dtype=bf16, buffer=nl.psum)
-            _transpose(t, tb[:, c:c + P], eye)
-            col = nl.ndarray((P, 1), dtype=bf16, buffer=nl.sbuf)
-            nisa.tensor_reduce(dst=col, op=nl.maximum, data=t, axis=1)
-            wide = nl.ndarray((P, P), dtype=bf16, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=wide, src=col.ap(pattern=[[1, P], [0, P]]))
-            back = nl.ndarray((P, P), dtype=bf16, buffer=nl.psum)
-            _transpose(back, wide, eye)
-            nisa.tensor_scalar(dst=out[:, c:c + P], data=back, op0=nl.multiply, operand0=-inv_sqrt, op1=nl.add, operand1=-MARGIN)
+            _transpose(t, tb[:, c * P:(c + 1) * P], eye)
+            nisa.tensor_reduce(dst=cols[:, c:c + 1], op=nl.maximum, data=t, axis=1)
+        col, low = (nl.ndarray((P, 1), dtype=bf16, buffer=nl.sbuf) for _ in range(2))
+        nisa.tensor_reduce(dst=col, op=nl.minimum, data=cols, axis=1)
+        wide = nl.ndarray((P, P), dtype=bf16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=wide, src=col.ap(pattern=[[1, P], [0, P]]))
+        back = nl.ndarray((P, P), dtype=bf16, buffer=nl.psum)
+        _transpose(back, wide, eye)
+        nisa.tensor_reduce(dst=low, op=nl.minimum, data=back, axis=1)
         shift = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_reduce(dst=shift, op=nl.maximum, data=out[:, 0:qn], axis=1)
+        nisa.tensor_scalar(dst=shift, data=low, op0=nl.multiply, operand0=-inv_sqrt, op1=nl.add, operand1=-MARGIN)
         shifted = nl.ndarray((P, nk), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=shifted, data=bias, op0=nl.add, operand0=shift)
         return shifted
 
-    def _soft_step(block, i, js, s, shifted, acc, den, tot, few):
-        """Group i, key tiles js: E = exp(S / sqrt(hd) + shifted bias), straight from PSUM; acc += V_j^T E; den += ones^T E or tot += E.
+    def _soft_step(block, i, js, s, shifted, acc, tot, few):
+        """Group i, key tiles js: E = exp(S / sqrt(hd) + shifted bias), straight from PSUM; acc += V_j^T E; tot += E.
         ``few``: [E of a full group, the bf16 sum of it and of those after it] and one entry more per further group, until tot takes the sum."""
         qn, vh, w = block[2], block[5], len(js)
         e = nl.ndarray((P, w, QT), dtype=bf16, buffer=nl.sbuf)
@@ -142,10 +141,7 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
         nisa.activation(dst=e[:, :, 0:qn], op=nl.exp, data=s[:, :, 0:qn], scale=inv_sqrt, bias=shifted[:, js[0]:js[0] + 1])
         for a, j in enumerate(js):
             nisa.nc_matmul(dst=acc[:, 0:qn], stationary=vh[:, j, :], moving=e[:, a, 0:qn], accumulate=(j > 0))
-        if R and i % R == 0:
-            for a, j in enumerate(js):
-                nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones, moving=e[:, a, 0:qn], accumulate=(j > 0))
-        elif w < W or not FEW:
+        if w < W or not FEW:
             nisa.tensor_tensor(dst=tot[:, 0:w, 0:qn], data1=tot[:, 0:w, 0:qn], data2=e[:, :, 0:qn], op=nl.add)
         elif not few:
             few.append(e)
@@ -159,11 +155,13 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
             nisa.tensor_tensor(dst=tot[:, :, 0:qn], data1=tot[:, :, 0:qn], data2=few[min(1, len(few) - 1)][:, :, 0:qn], op=nl.add)
             few.clear()
 
-    def _soft_finish(block, acc, den, tot, dmax):
+    def _soft_finish(block, acc, tot, dmax):
         """o^T = acc / den to HBM; dmax [1, 1] = the largest row sum of the block's real queries."""
         h, q0, qn = block[:3]
-        for i in range(W):  # the same on every partition
-            nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones32, moving=tot[:, i, 0:qn], accumulate=(R > 0 or i > 0))
+        for i in range(1, W):
+            nisa.tensor_tensor(dst=tot[:, 0, 0:qn], data1=tot[:, 0, 0:qn], data2=tot[:, i, 0:qn], op=nl.add)
+        den = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # row sums, the same on every partition
+        nisa.nc_matmul(dst=den[:, 0:qn], stationary=ones32, moving=tot[:, 0, 0:qn], accumulate=False)
         real = nl.ndarray((1, QT), dtype=f32, buffer=nl.sbuf)  # kbias of the queries: 0, or MASKED for padding
         nisa.dma_copy(dst=real[:, 0:qn], src=qbias.ap(pattern=[[1, 1], [1, qn]], offset=q0))
         # min(den, 3e38 for a real query, 0 for a padded one); one partition is enough, all hold the same row sums
@@ -203,7 +201,6 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
             nxt, steps = _load(*blocks[i + 1]) if i + 1 < len(blocks) else (None, [])
             top = nl.ndarray((P, QT), dtype=f32, buffer=nl.sbuf)
             acc = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # o^T (unnormalised) [d, q]
-            den = nl.ndarray((P, QT), dtype=f32, buffer=nl.psum)  # row sums, the same on every partition
             tot = nl.ndarray((P, W, QT), dtype=f32, buffer=nl.sbuf)  # what VectorE adds, per partition
             nisa.memset(dst=tot, value=0.0)
             few = []
@@ -216,8 +213,8 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
                     c = j - lead
                     if nxt is not None and c >= 0 and c % every == 0 and c // every < nc:
                         _max_step(nxt, c // every, _coarse(nxt, c // every), top)
-                _soft_step(cur, i_group, js, s, shifted, acc, den, tot, few)
-            _soft_finish(cur, acc, den, tot, dmax[:, i % nb:i % nb + 1])
+                _soft_step(cur, i_group, js, s, shifted, acc, tot, few)
+            _soft_finish(cur, acc, tot, dmax[:, i % nb:i % nb + 1])
             if i % nb == nb - 1:
                 kv = kvs[i // nb]
                 nisa.dma_copy(dst=den_max[kv:kv + 1, :], src=dmax)
@@ -231,7 +228,6 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     pid = nl.program_id(0) if nl.program_ndim() else 0
     nk = M // P
-    STRIDE = min(32, N // P)
     inv_sqrt = 1.0 / math.sqrt(HD)
 
     oT = nl.ndarray((nq * HD, n), dtype=bf16, buffer=nl.shared_hbm)
@@ -239,9 +235,8 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
     den_max = nl.ndarray((nkv, nb), dtype=f32, buffer=nl.shared_hbm)
     # Two buffers for K and V take 8 M bytes per partition: at most 98 of the 192 KB. Above that one buffer, and every KV head starts anew.
     TWO = 12288
-    # Every R-th group of W key tiles adds its row sums on TensorE, the others on VectorE (R = 0: all of them), there up to FEW full groups in bf16 before
-    # the fp32 sum (0: each group in fp32).
-    R, FEW = (0, 4) if M > TWO else (8, 0)
+    STRIDE = N // P  # one window of 128 generated keys, spread over all of them, is the sample for the softmax shift
+    FEW = 4 if M > TWO else 2  # full groups of W key tiles summed in bf16 before the fp32 sum (0: each group in fp32)
     ones = nl.ndarray((P, P), dtype=bf16, buffer=nl.sbuf)
     nisa.memset(dst=ones, value=1.0)
     ones32 = nl.ndarray((P, P), dtype=f32, buffer=nl.sbuf)
@@ -267,9 +262,8 @@ def gen_attn(qT, kT, v, kbias, qbias, cosT, sinT, qn):
     bias = nl.ndarray((P, nk), dtype=f32, buffer=nl.sbuf)  # bias[p, j] of key j * 128 + p
     nisa.dma_copy(dst=bias, src=kbias.ap(pattern=[[1, P], [P, nk]], offset=0))
     ub = M - N
-    # first key of each 128-key block of the sample; the last prompt block may run into the generated keys, and the last
-    # generated window may overlap the one before it
-    starts = list(range(0, ub, P)) + [ub + min(a, N - P * STRIDE) for a in range(0, N, P * STRIDE)]
+    # first key of each 128-key block of the sample; the last prompt block may run into the generated keys
+    starts = [*range(0, ub, P), ub]
     nc = len(starts)
     # Masked keys are among the prompt's and in the last tile only (engine.split_lengths): those tiles stay single, each key with its own bias.
     first = -(-ub // P)
